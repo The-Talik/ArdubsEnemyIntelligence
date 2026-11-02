@@ -6,6 +6,7 @@ using System.Reflection.Emit;
 using HarmonyLib;
 using Kingmaker.AI;
 using Kingmaker.AI.Blueprints;
+using Kingmaker.AI.Blueprints.Considerations;
 using Kingmaker.Controllers;
 using Kingmaker.EntitySystem.Entities;
 using Kingmaker.RuleSystem.Rules.Damage;
@@ -18,6 +19,7 @@ namespace ArdubsEnemyIntelligence;
 
 internal static class TargetingPatches
 {
+    [ThreadStatic] private static DecisionContext? ScoringUnconsciousTarget;
     private static void Guard(Action action)
     {
         try
@@ -125,6 +127,8 @@ internal static class TargetingPatches
         {
             internal bool RunOriginal;
             internal decimal? PreviousBest;
+            internal bool UnconsciousScope;
+            internal DecisionContext? PreviousUnconsciousTarget;
         }
 
         [HarmonyPrefix]
@@ -145,6 +149,12 @@ internal static class TargetingPatches
                 {
                     state.PreviousBest = context.BestScore;
                     context.BestScore = 0m;
+                    if (TargetingState.PrioritizesUnconscious(context))
+                    {
+                        state.PreviousUnconsciousTarget = ScoringUnconsciousTarget;
+                        state.UnconsciousScope = true;
+                        ScoringUnconsciousTarget = context;
+                    }
                 }
                 return true;
             });
@@ -177,11 +187,29 @@ internal static class TargetingPatches
 
         private static void RestoreBest(DecisionContext context, TargetScoreState? state)
         {
+            if (state?.UnconsciousScope == true)
+            {
+                ScoringUnconsciousTarget = state.PreviousUnconsciousTarget;
+                state.UnconsciousScope = false;
+            }
             if (state?.PreviousBest != null)
             {
                 context.BestScore = state.PreviousBest.Value;
                 state.PreviousBest = null;
             }
+        }
+    }
+
+    [HarmonyPatch(typeof(LifeStateConsideration), nameof(LifeStateConsideration.Score))]
+    private static class UnconsciousLifeStatePatch
+    {
+        [HarmonyPostfix]
+        private static void Postfix(DecisionContext context, ref float __result)
+        {
+            // Only neutralize this one life-state preference during an eligible
+            // offensive target assessment. Actor checks, corpses, sleep policy,
+            // ability restrictions, and native range/path gates remain intact.
+            if (ReferenceEquals(ScoringUnconsciousTarget, context)) __result = 1f;
         }
     }
 
@@ -287,12 +315,30 @@ internal static class TargetingPatches
             var matches = codes.Where(code => code.opcode == OpCodes.Call &&
                 code.operand is MethodInfo method && method.DeclaringType == typeof(decimal) &&
                 method.Name == "op_LessThan").ToArray();
+            var comparisons = codes.Where(code => code.opcode == OpCodes.Call &&
+                code.operand is MethodInfo method && method.DeclaringType == typeof(decimal) &&
+                method.Name == "op_GreaterThan").ToArray();
             if (matches.Length != 1)
             {
                 throw new InvalidOperationException("Cannot identify the game's target-score early-exit comparison.");
             }
+            if (comparisons.Length != 2)
+                throw new InvalidOperationException("Cannot identify the game's final target-score comparison.");
             foreach (var code in codes)
             {
+                if (ReferenceEquals(code, comparisons[1]))
+                {
+                    var context = new CodeInstruction(OpCodes.Ldarg_0);
+                    context.labels.AddRange(code.labels);
+                    code.labels.Clear();
+                    yield return context;
+                    yield return new CodeInstruction(OpCodes.Ldarg_1);
+                    yield return new CodeInstruction(OpCodes.Ldarg_S, (byte)4);
+                    yield return new CodeInstruction(OpCodes.Ldind_Ref);
+                    yield return new CodeInstruction(OpCodes.Ldarg_S, (byte)5);
+                    yield return new CodeInstruction(OpCodes.Ldind_Ref);
+                    code.operand = AccessTools.Method(typeof(TargetingState), nameof(TargetingState.PreferTarget));
+                }
                 if (ReferenceEquals(code, matches[0]))
                 {
                     var context = new CodeInstruction(OpCodes.Ldarg_0);

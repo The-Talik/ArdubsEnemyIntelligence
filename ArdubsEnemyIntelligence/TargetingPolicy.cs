@@ -8,8 +8,17 @@ internal static class TargetingPolicy
 
     // Sleep keeps its separate command-cancellation rule. A target actually
     // knocked out or killed is the one exception to the per-turn target lock.
-    internal static bool ReleasesDownedTarget(bool unconscious, bool dead, bool sleeping) =>
-        dead || unconscious && !sleeping;
+    internal static bool ReleasesDownedTarget(bool unconscious, bool dead, bool sleeping,
+        bool prioritizeUnconscious = false) =>
+        dead || unconscious && !sleeping && !prioritizeUnconscious;
+
+    internal static bool PrefersUnconscious(bool enabled, bool unconscious, bool dead, bool sleeping) =>
+        enabled && unconscious && !dead && !sleeping;
+
+    // Priority is an ordering rule, not an arbitrary score multiplier. Never
+    // turn a zero/rejected action into a choice, regardless of target priority.
+    internal static bool PrefersTarget(decimal score, decimal bestScore, bool preferred, bool bestPreferred) =>
+        score > 0m && (bestScore <= 0m || (preferred != bestPreferred ? preferred : score > bestScore));
 
     internal static double ReassessmentChance(int intelligence, int zeroAt, int certainAt)
     {

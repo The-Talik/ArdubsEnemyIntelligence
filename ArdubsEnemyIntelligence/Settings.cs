@@ -10,6 +10,7 @@ public sealed class Settings : UnityModManager.ModSettings
     public bool ApplyToEnemies = true;
     public bool ApplyToAlliedNpcs = true;
     public bool AvoidSleepingTargets = true;
+    public bool PrioritizeUnconsciousTargets;
     public bool FixAttackOfOpportunityAwareness = true;
     public bool ExpandReinforcementDetection = true;
     public bool DefaultReinforcementRangeMultiplier = true;
@@ -36,6 +37,7 @@ public sealed class Settings : UnityModManager.ModSettings
     public bool SeparateLoggingConfigured;
     public bool InGameLogging = true;
     public bool UmmLogging = true;
+    public bool LogReinforcementDetection = true;
     public bool ShowLearningInLog = true;
     public bool ShowKnowledgeInHoverInspector;
 
@@ -245,6 +247,9 @@ public sealed class Settings : UnityModManager.ModSettings
             AvoidSleepingTargets = GUILayout.Toggle(AvoidSleepingTargets,
                 new GUIContent("Enemies: avoid sleeping targets while active opponents remain (Default On)",
                     "This option only affects enemy AI. Unreachable or unseen awake combat opponents still count. Enemy AI can target sleepers once all other opponents are dead or incapacitated. Enabled allied NPCs never directly target sleepers, even with this option off. Player commands are unchanged."));
+            PrioritizeUnconsciousTargets = GUILayout.Toggle(PrioritizeUnconsciousTargets,
+                PathOption("Prioritize unconscious targets", settings => settings.PrioritizeUnconsciousTargets,
+                    "When reassessing, managed AI prefers eligible unconscious opponents over conscious ones. Risk/Squish/Dist still ranks targets within each group. Keeps attacking a target that falls unconscious; death still releases it. Sleeping-target protections and player commands are unchanged. Defaults: WotR Off / Mod Off / PnP On."));
             FixAttackOfOpportunityAwareness = GUILayout.Toggle(FixAttackOfOpportunityAwareness,
                 new GUIContent("Fix AoO awareness check (Default On)",
                     "In turn-based combat, the attacker must know about the provoking unit, not vice versa. Being unaware of an attacker no longer prevents that attacker's opportunity attack. Applies to both sides, including player characters. Native reach, concealment, reaction limits, conditions, and movement exemptions are unchanged. Off restores the vanilla awareness check."));
@@ -253,7 +258,7 @@ public sealed class Settings : UnityModManager.ModSettings
                     "While a turn-based battle is underway, eligible waiting enemies can spot its participants farther away. Requires native visibility and a complete terrain-clearance route. One qualifying observer alerts its group through vanilla combat joining. Script-controlled, passive, ambush, non-aggro, and explicit-vision-override groups are left alone. Ordinary exploration detection is unchanged."));
             DrawWeight("Reinforcement detection multiplier", "Multiplier of the waiting enemy's normal sight range. 1 keeps vanilla detection. Only applies with enemy scope and reinforcement detection enabled.",
                 ref DefaultReinforcementRangeMultiplier, ref ReinforcementRangeMultiplier,
-                ref reinforcementRangeMultiplierText, 2f, 1f);
+                ref reinforcementRangeMultiplierText, 2f, 1f, 10f);
             GUILayout.Space(8);
             DrawSubheading("Learning");
             DrawDescription("Values are Intelligence scores: 0% chance at or below the 0% value; 100% chance at or above the 100% value.");
@@ -322,11 +327,11 @@ public sealed class Settings : UnityModManager.ModSettings
         var previousEnabled = GUI.enabled;
         GUI.enabled = previousEnabled && ModEnabled;
         GUILayout.BeginHorizontal();
-        if (GUILayout.Button(new GUIContent("WotR Defaults", "Disable all pathfinding overrides and footprint displays; AI settings and logging are unchanged.")))
+        if (GUILayout.Button(new GUIContent("WotR Defaults", "Disable pathfinding overrides, footprint displays, and unconscious-target priority. Other AI settings and logging are unchanged.")))
             ApplyPathfindingPreset(PathfindingPreset.Wotr);
-        if (GUILayout.Button(new GUIContent("Mod Defaults", "Restore this mod's pathfinding defaults; AI settings and logging are unchanged.")))
+        if (GUILayout.Button(new GUIContent("Mod Defaults", "Restore this mod's pathfinding defaults and turn unconscious-target priority off. Other AI settings and logging are unchanged.")))
             ApplyPathfindingPreset(PathfindingPreset.Reset);
-        if (GUILayout.Button(new GUIContent("PnP Defaults", "Closest supported Pathfinder 1e settings, not full tabletop rules. No friendly stopping, including five-foot steps. No squeezing/Acrobatics or hidden-creature collision system.")))
+        if (GUILayout.Button(new GUIContent("PnP Defaults", "Closest supported Pathfinder 1e settings, not full tabletop rules. Enables unconscious-target priority. No friendly stopping, including five-foot steps. No squeezing/Acrobatics or hidden-creature collision system.")))
             ApplyPathfindingPreset(PathfindingPreset.Pnp);
         GUILayout.EndHorizontal();
         var oldBodyBlocking = EnableBodyBlocking;
@@ -381,6 +386,9 @@ public sealed class Settings : UnityModManager.ModSettings
         UmmLogging = GUILayout.Toggle(UmmLogging, "Write targeting details to the UMM log (Default On)");
         ShowLearningInLog = GUILayout.Toggle(ShowLearningInLog, "Show learning in log (Default On)");
         ShowBodyBlockingInLog = GUILayout.Toggle(ShowBodyBlockingInLog, "Log pathfinding diagnostics (Default On)");
+        LogReinforcementDetection = GUILayout.Toggle(LogReinforcementDetection,
+            new GUIContent("Log reinforcement detection checks to UMM (Default On)",
+                "Requires UMM logging. Records scanner activity, nearby inactive/unrevealed units, and reasons waiting enemies were not alerted. Repeated details are throttled; no extra route searches or in-game messages."));
         ProfileCursorPerformance = GUILayout.Toggle(ProfileCursorPerformance,
             "Profile cursor/pathfinding timings in UMM log (Default Off)");
     }
@@ -468,13 +476,14 @@ public sealed class Settings : UnityModManager.ModSettings
         RefreshBodyRules();
     }
 
-    // No scene access: preset behavior and settings isolation can be tested offline.
+    // Configure preset values without reading or changing the active scene.
     internal void ConfigurePathfindingPreset(PathfindingPreset preset)
     {
         if (preset != PathfindingPreset.Wotr && preset != PathfindingPreset.Reset && preset != PathfindingPreset.Pnp)
             throw new System.ArgumentOutOfRangeException(nameof(preset));
         var vanilla = preset == PathfindingPreset.Wotr;
         var pnp = preset == PathfindingPreset.Pnp;
+        PrioritizeUnconsciousTargets = pnp;
         EnableBodyBlocking = !vanilla;
         BlockHostilePassage = !vanilla;
         AllowAlliedPassage = true; // Inverted UI checkbox: unchecked.
@@ -630,7 +639,8 @@ public sealed class Settings : UnityModManager.ModSettings
     }
 
     private static void DrawWeight(string label, string explanation, ref bool useDefault,
-        ref float value, ref string? text, float defaultValue = 1f, float minimumValue = 0f)
+        ref float value, ref string? text, float defaultValue = 1f, float minimumValue = 0f,
+        float sliderMaximum = 3f)
     {
         var labelStyle = new GUIStyle(GUI.skin.label) { wordWrap = false };
         var toggleStyle = new GUIStyle(GUI.skin.toggle) { wordWrap = false };
@@ -646,7 +656,7 @@ public sealed class Settings : UnityModManager.ModSettings
         {
             GUI.enabled = wasEnabled && !useDefault;
             var current = useDefault ? defaultValue : value;
-            var moved = GUILayout.HorizontalSlider(current, minimumValue, System.Math.Max(defaultValue + 2f, current),
+            var moved = GUILayout.HorizontalSlider(current, minimumValue, System.Math.Max(sliderMaximum, current),
                 GUILayout.MinWidth(80f), GUILayout.ExpandWidth(true));
             if (!useDefault && moved != current)
             {

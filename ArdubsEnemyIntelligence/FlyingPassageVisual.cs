@@ -38,6 +38,12 @@ internal static class FlyingPassageVisual
         internal bool LoggedCrossing;
         internal float Applied;
         internal float Target;
+        internal float PeakTarget;
+        internal float PeakApplied;
+        internal float WrittenHeight;
+        internal float WrittenOffset;
+        internal bool HasWrittenOffset;
+        internal int OffsetResets;
         internal int SeenFrame;
     }
 
@@ -61,6 +67,7 @@ internal static class FlyingPassageVisual
             BodyBlocking.ToPoint(position), snapshot!.FlyoverBodies);
         var radius = snapshot.FlyoverBodies.Length == 0 ? 0 : snapshot.FlyoverBodies.Max(body => body.Radius);
         lift.Target = Mathf.SmoothStep(0, 1, (float)fraction) * Mathf.Clamp((float)radius * 0.9f, 0.75f, 1.8f);
+        lift.PeakTarget = Mathf.Max(lift.PeakTarget, lift.Target);
         lift.SeenFrame = Time.frameCount;
         if (fraction > 0.01 && !lift.LoggedCrossing && ArdubsEnemyIntelligenceMain.Settings.ShowBodyBlockingInLog)
         {
@@ -113,12 +120,26 @@ internal static class FlyingPassageVisual
         {
             var agent = pair.Key;
             var lift = pair.Value;
-            if (agent == null || !ArdubsEnemyIntelligenceMain.Settings.ModEnabled || !ArdubsEnemyIntelligenceMain.Settings.ShowFlyingPassageVisual ||
-                !CombatController.IsInTurnBasedCombat() || lift.SeenFrame < frame - 1)
+            var active = agent != null && ArdubsEnemyIntelligenceMain.Settings.ModEnabled &&
+                ArdubsEnemyIntelligenceMain.Settings.ShowFlyingPassageVisual &&
+                CombatController.IsInTurnBasedCombat() && lift.SeenFrame >= frame - 1;
+            if (!active)
                 lift.Target = 0;
-            ApplyLift(agent!, lift, deltaTime);
+            // UnitMoveController advances movement with this adjusted clock,
+            // not UMM's Unity frame delta. Fast turn playback must speed up the
+            // cosmetic ascent too. Use frame time only when clearing an old lift.
+            var liftDeltaTime = active
+                ? Kingmaker.Game.Instance?.TimeController?.DeltaTime ?? deltaTime
+                : deltaTime;
+            ApplyLift(agent!, lift, liftDeltaTime);
             if (lift.Applied <= 0.0001f && lift.Target <= 0.0001f)
+            {
+                if (lift.LoggedCrossing && ArdubsEnemyIntelligenceMain.Settings.ShowBodyBlockingInLog)
+                    TargetingLog.Write($"Flying passage complete: {agent?.Unit?.EntityData?.CharacterName ?? "removed unit"}; " +
+                        $"peak requested lift {lift.PeakTarget:0.00}m; peak applied model offset {lift.PeakApplied:0.00}m; " +
+                        $"visual {lift.Visual?.name ?? "missing"}; offset overwritten before restore {lift.OffsetResets} times; late-frame application");
                 Lifts.Remove(agent!);
+            }
         }
     }
 
@@ -147,20 +168,50 @@ internal static class FlyingPassageVisual
         return animator != null && !ReferenceEquals(animator, view.transform) ? animator : null;
     }
 
+    internal static void RestoreModelOffsets()
+    {
+        foreach (var lift in Lifts.Values) RestoreModelOffset(lift);
+    }
+
+    // An animated transform can have been rewritten since our last application.
+    // Subtract only an offset that is still there; never subtract it from a new
+    // animation pose. Preserve horizontal changes made by other view systems.
+    internal static float RestoreModelHeight(float current, float written, float offset) =>
+        Math.Abs(current - written) <= 0.0001f ? current - offset : current;
+
+    private static void RestoreModelOffset(Lift lift)
+    {
+        if (!lift.HasWrittenOffset) return;
+        lift.HasWrittenOffset = false;
+        if (lift.Visual == null) return;
+        var position = lift.Visual.localPosition;
+        var restored = RestoreModelHeight(position.y, lift.WrittenHeight, lift.WrittenOffset);
+        if (Math.Abs(position.y - lift.WrittenHeight) > 0.0001f)
+            lift.OffsetResets++;
+        else
+        {
+            position.y = restored;
+            lift.Visual.localPosition = position;
+        }
+    }
+
     private static void ApplyLift(UnitMovementAgent agent, Lift lift, float deltaTime)
     {
+        RestoreModelOffset(lift);
         var visual = agent == null ? null : VisualTransform(agent);
-        if (lift.Visual != null && lift.Visual != visual && lift.Applied > 0)
-            lift.Visual.localPosition -= Vector3.up * lift.Applied;
         lift.Visual = visual;
         if (visual == null)
         {
             lift.Applied = 0;
             return;
         }
-        var basePosition = visual.localPosition - Vector3.up * lift.Applied;
-        lift.Applied = Mathf.MoveTowards(lift.Applied, lift.Target, Mathf.Max(0.01f, deltaTime) * 4f);
+        var basePosition = visual.localPosition;
+        lift.Applied = Mathf.MoveTowards(lift.Applied, lift.Target, Mathf.Max(0f, deltaTime) * 4f);
+        lift.PeakApplied = Mathf.Max(lift.PeakApplied, lift.Applied);
         visual.localPosition = basePosition + Vector3.up * lift.Applied;
+        lift.WrittenHeight = visual.localPosition.y;
+        lift.WrittenOffset = lift.Applied;
+        lift.HasWrittenOffset = lift.Applied > 0;
     }
 
     private static void RefreshPreview()

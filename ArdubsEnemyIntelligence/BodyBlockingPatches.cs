@@ -230,9 +230,15 @@ internal static class BodyBlockingPatches
             __state = new Before(ReferenceEquals(__instance.m_RequestedPath, __0), PerformanceDiagnostics.Start());
 
         [HarmonyPostfix]
-        private static void Postfix(PathVisualizer __instance, Path __0, Vector3 __1, Before __state)
+        private static void Postfix(PathVisualizer __instance, Path __0, Vector3 __1, float __2, Before __state)
         {
-            if (__state.Requested) Guard(() => BodyBlocking.LogPreviewPath(__instance, __0, __1));
+            if (__state.Requested)
+            {
+                // Record the old marker before clearing it, so the log can
+                // distinguish a stale route from native endpoint projection.
+                Guard(() => BodyBlocking.LogPreviewPath(__instance, __0, __1, __2));
+                Guard(() => BodyBlocking.ClearFailedPreview(__instance, __0, __state.Requested));
+            }
             PerformanceDiagnostics.End(PerformanceDiagnostics.Stage.PreviewUpdate, __state.Started);
         }
     }

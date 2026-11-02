@@ -484,8 +484,7 @@ internal static class BodyBlocking
     }
 
     // The native path/budget, not the destination's approach radius, determines
-    // where movement ends. Kept free of scene reads so actual tick integration
-    // can be tested with native path objects outside Unity.
+    // where movement ends. This calculation uses only the supplied path snapshot.
     internal static double LimitStep(Snapshot snapshot, Vector3 previous, Vector3 next,
         Path? path, int waypoint, double budget, bool stopsHere)
     {
@@ -569,6 +568,8 @@ internal static class BodyBlocking
     private static string At(Vector3 value) => $"({value.x:0.0}, {value.z:0.0})";
     private static string At(Point value) => $"({value.X:0.0}, {value.Z:0.0})";
     private static string At(Vector3? value) => value.HasValue ? At(value.Value) : "none";
+    private static string At3(Vector3? value) => value.HasValue
+        ? $"({value.Value.x:0.00}, {value.Value.y:0.00}, {value.Value.z:0.00})" : "none";
     private static string Distance(double? value) => value.HasValue ? $"{value.Value:0.00}m" : "unknown";
     private static Vector3? PathEnd(Path? path) => path?.vectorPath != null && path.vectorPath.Count > 0
         ? path.vectorPath[path.vectorPath.Count - 1] : (Vector3?)null;
@@ -614,9 +615,26 @@ internal static class BodyBlocking
             }));
     }
 
-    internal static void LogPreviewPath(PathVisualizer preview, Path path, Vector3 requestedTarget)
+    internal static bool FailedLatestPreview(bool wasRequested, PathCompleteState status) =>
+        wasRequested && status != PathCompleteState.Complete;
+
+    internal static void ClearFailedPreview(PathVisualizer preview, Path path, bool wasRequested)
     {
-        if (!ArdubsEnemyIntelligenceMain.Settings.ShowBodyBlockingInLog || !ArdubsEnemyIntelligenceMain.Settings.BodyBlockingEnabled ||
+        if (!ArdubsEnemyIntelligenceMain.Settings.ModEnabled || !CombatController.IsInTurnBasedCombat() ||
+            !FailedLatestPreview(wasRequested, path.CompleteState)) return;
+        // Native UpdatePath leaves the old successful path on screen when the
+        // newest request fails. Release only the preview's claim via its own
+        // cleanup; active movement commands retain their separate path claims.
+        preview.Clear();
+        preview.m_VisualPath.Clear();
+        preview.m_ReplacementVectorPath.Clear();
+        preview.m_LastUpdateData = null;
+    }
+
+    internal static void LogPreviewPath(PathVisualizer preview, Path path, Vector3 requestedTarget,
+        float requestedRadius)
+    {
+        if (!ArdubsEnemyIntelligenceMain.Settings.ShowBodyBlockingInLog || !ArdubsEnemyIntelligenceMain.Settings.ModEnabled ||
             !CombatController.IsInTurnBasedCombat()) return;
         var actor = CombatController.Mount ?? CombatController.SelectedUnit;
         if (actor?.View == null) return;
@@ -630,14 +648,23 @@ internal static class BodyBlocking
             snapshot != null && !BodyBlockingPolicy.CanStop(ToPoint(visualEnd.Value), snapshot.Bodies);
         var missingSnapshot = status == PathCompleteState.Complete && snapshot != null && pathSnapshot == null;
         var rejectedApproach = pathSnapshot?.OccupiedApproachStopsRejected > 0;
-        if (status == PathCompleteState.Complete && !blocked && !missingSnapshot && !rejectedApproach) return;
+        var projectedEnd = (path as ABPath)?.endPoint;
+        // Display diagnostics only: don't invent a new endpoint or reject a
+        // valid route merely because native graph projection moved its goal.
+        var distantProjection = projectedEnd.HasValue && Vector3.Distance(projectedEnd.Value, goal) > 2f;
+        var distantRouteEnd = routeEnd.HasValue && Vector3.Distance(routeEnd.Value, goal) > requestedRadius + 2f;
+        if (status == PathCompleteState.Complete && !blocked && !missingSnapshot && !rejectedApproach &&
+            !distantProjection && !distantRouteEnd) return;
         var key = $"{actor.CharacterName}:{status}:{Math.Round(requestedTarget.x)}:" +
-            $"{Math.Round(requestedTarget.z)}:{blocked}:{missingSnapshot}:{rejectedApproach}";
+            $"{Math.Round(requestedTarget.z)}:{blocked}:{missingSnapshot}:{rejectedApproach}:" +
+            $"{distantProjection}:{distantRouteEnd}:{At(projectedEnd)}";
         var now = DateTime.UtcNow;
         if (key == LastPreviewLogKey && now - LastPreviewLogUtc < TimeSpan.FromSeconds(5)) return;
         LastPreviewLogKey = key;
         LastPreviewLogUtc = now;
         if (snapshot == null) snapshot = Capture(actor.View.AgentASP);
+        var pointer = Kingmaker.Game.Instance.DefaultPointerController;
+        var hovered = pointer.PointerOn != null ? pointer.PointerOn.GetComponent<UnitEntityView>()?.EntityData : null;
         TargetingLog.Write($"Pathfinding preview #{Trace(path)}: {actor.CharacterName}; command {CommandFor(actor)}; " +
             $"request {status}; actor now {At(actor.Position)}; search start " +
             $"{(snapshot == null ? "unknown" : At(snapshot.Origin))} " +
@@ -647,6 +674,13 @@ internal static class BodyBlocking
             $"route end {At(routeEnd)} ({StopStatus(snapshot, routeEnd)}); " +
             $"displayed path end {At(PathEnd(preview.m_CurrentPath))}; " +
             $"displayed path is request {ReferenceEquals(preview.m_CurrentPath, path)}; " +
+            $"cursor world {At3(pointer.WorldPosition)}; hovered unit " +
+            $"{(hovered == null ? "none" : hovered.CharacterName + " [" + hovered.UniqueId + "] at " + At3(hovered.Position))}; " +
+            $"request goal {At3(goal)}; requested radius {requestedRadius:0.00}m; " +
+            $"native projected end {At3(projectedEnd)}; distant projection {distantProjection}; " +
+            $"distant route end {distantRouteEnd}; current visual goal {At3(preview.m_CurrentPathTargetPoint)}; " +
+            $"previous/current prediction goal {At3(preview.m_LastUpdateData?.ApproachPoint)}; " +
+            $"latest failed request clears old preview {status != PathCompleteState.Complete}; " +
             $"occupied displayed stop {blocked}; requested path snapshot {(pathSnapshot == null ? "missing" : "present")}; " +
             $"clearance trimmed {pathSnapshot?.ClearanceLimited == true}; " +
             $"occupied in-range stops rejected {pathSnapshot?.OccupiedApproachStopsRejected ?? 0}; " +

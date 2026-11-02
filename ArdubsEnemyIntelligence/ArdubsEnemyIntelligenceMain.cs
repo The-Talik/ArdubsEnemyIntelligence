@@ -24,13 +24,17 @@ public static class ArdubsEnemyIntelligenceMain
             modEntry.OnSaveGUI = entry => Settings.Save(entry);
             modEntry.OnUpdate = (_, deltaTime) =>
             {
+                FlyingPassageVisual.RestoreModelOffsets();
+                PerformanceDiagnostics.Frame(UnityEngine.Time.unscaledDeltaTime);
+                PerformanceDiagnostics.ReportIfDue();
+            };
+            modEntry.OnLateUpdate = (_, deltaTime) =>
+            {
                 var start = PerformanceDiagnostics.Start();
                 try { FlyingPassageVisual.Update(deltaTime); }
                 finally
                 {
                     PerformanceDiagnostics.End(PerformanceDiagnostics.Stage.FlyingVisual, start);
-                    PerformanceDiagnostics.Frame(UnityEngine.Time.unscaledDeltaTime);
-                    PerformanceDiagnostics.ReportIfDue();
                 }
             };
             harmony = new Harmony(modEntry.Info.Id);

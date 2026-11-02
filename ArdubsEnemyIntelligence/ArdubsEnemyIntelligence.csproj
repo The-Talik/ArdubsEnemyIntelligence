@@ -5,14 +5,17 @@
     <Nullable>enable</Nullable>
     <AssemblyName>ArdubsEnemyIntelligence</AssemblyName>
     <RootNamespace>ArdubsEnemyIntelligence</RootNamespace>
-    <Version>0.1.71</Version>
+    <Version>0.1.77</Version>
     <Title>Ardub's Enemy Intelligence</Title>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
   </PropertyGroup>
   <Import Project="$(MSBuildProjectDirectory)/../GamePath.props" Condition="Exists('$(MSBuildProjectDirectory)/../GamePath.props')" />
   <ItemGroup>
     <Reference Include="$(WrathInstallDir)/Wrath_Data/Managed/Assembly-CSharp.dll" Publicize="true" Private="false" />
-    <Reference Include="$(WrathInstallDir)/Wrath_Data/Managed/0Harmony.dll" Private="false" />
+    <Reference Include="$(WrathInstallDir)/Wrath_Data/Managed/0Harmony.dll" Private="false"
+               Condition="Exists('$(WrathInstallDir)/Wrath_Data/Managed/0Harmony.dll')" />
+    <Reference Include="$(WrathInstallDir)/Wrath_Data/Managed/UnityModManager/0Harmony.dll" Private="false"
+               Condition="!Exists('$(WrathInstallDir)/Wrath_Data/Managed/0Harmony.dll')" />
     <Reference Include="$(WrathInstallDir)/Wrath_Data/Managed/UnityModManager/UnityModManager.dll" Private="false" />
     <Reference Include="$(WrathInstallDir)/Wrath_Data/Managed/UnityEngine.CoreModule.dll" Private="false" />
     <Reference Include="$(WrathInstallDir)/Wrath_Data/Managed/UnityEngine.AnimationModule.dll" Private="false" />

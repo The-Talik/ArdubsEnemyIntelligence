@@ -1,5 +1,6 @@
 bin/
 obj/
+tests/
 .vs/
 GamePath.props
 EnemyIntelligence-*.zip

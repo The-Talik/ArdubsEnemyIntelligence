@@ -149,7 +149,8 @@ internal static partial class TargetingState
         var locked = memory.TargetLock.Target;
         if (locked == null || !TargetingPolicy.ReleasesDownedTarget(
                 locked.State.IsUnconscious, locked.State.IsDead,
-                locked.State.HasCondition(UnitCondition.Sleeping)) ||
+                locked.State.HasCondition(UnitCondition.Sleeping),
+                ArdubsEnemyIntelligenceMain.Settings.PrioritizeUnconsciousTargets) ||
             !memory.TargetLock.Release(locked)) return;
         if (ReferenceEquals(memory.CommittedTarget, locked)) memory.CommittedTarget = null;
         memory.LockedByTurnRoll = false;
@@ -277,7 +278,8 @@ internal static partial class TargetingState
         // Preserve native UpdateTarget's fallback: it first looks for another
         // nearby conscious target, then may continue on the unconscious one.
         if (TargetingPolicy.ReleasesDownedTarget(target.State.IsUnconscious,
-                target.State.IsDead, target.State.HasCondition(UnitCondition.Sleeping))) return nativeResult;
+                target.State.IsDead, target.State.HasCondition(UnitCondition.Sleeping),
+                ArdubsEnemyIntelligenceMain.Settings.PrioritizeUnconsciousTargets)) return nativeResult;
         if (nativeResult && memory.DownedTargetReleased)
         {
             if (!IsValidTarget(command.Executor, target)) return false;
@@ -505,6 +507,14 @@ internal static partial class TargetingState
             return;
         }
 
+        var forwardedIssue = ForwardedAbilityTargeting.TargetIssue(context.Ability, new Kingmaker.Utility.TargetWrapper(target));
+        if (forwardedIssue != null)
+        {
+            context.CurrentScore = 0m;
+            RecordSkipped(memory, action, target, forwardedIssue);
+            return;
+        }
+
         if (!memory.Profiles.TryGetValue(action, out var profiles))
         {
             profiles = AttackAssessment.Resolve(action, context);
@@ -528,7 +538,10 @@ internal static partial class TargetingState
             var single = profiles.Length > 1
                 ? EvaluateSquish(actor, target, action, context, knowledge, profiles.Take(1).ToArray()) : squish;
             var trace = new ScoreTrace(breakdown,
-                new[] { DescribeRisk(actor, knowledge, risk), "", squish.Description, "" }, single);
+                new[] { DescribeRisk(actor, knowledge, risk), "", squish.Description, "" }, single)
+            {
+                PrioritizedUnconscious = PrioritizesUnconscious(context)
+            };
             if (!UsesDistance(action, context))
             {
                 trace.SetDistance(1m,
@@ -573,6 +586,28 @@ internal static partial class TargetingState
 
     internal static bool UsesCustomScore(AiAction action, DecisionContext context) =>
         CurrentMemory(context.Unit) != null && AttackAssessment.IsScoredAction(action, context);
+
+    internal static bool PrioritizesUnconscious(DecisionContext context) =>
+        context.Target?.Unit is { } target && TargetingPolicy.PrefersUnconscious(
+            ArdubsEnemyIntelligenceMain.Settings.PrioritizeUnconsciousTargets,
+            target.State.IsUnconscious, target.State.IsDead, target.State.HasCondition(UnitCondition.Sleeping)) &&
+        IsValidTarget(context.Unit, target);
+
+    internal static bool PreferTarget(decimal score, decimal bestScore, DecisionContext context,
+        AiAction action, AiAction? bestAction, UnitEntityData? bestTarget)
+    {
+        if (!ArdubsEnemyIntelligenceMain.Settings.PrioritizeUnconsciousTargets ||
+            bestAction == null || bestTarget == null || context.Target?.Unit == null ||
+            CurrentMemory(context.Unit) is not { } memory ||
+            !memory.Scores.TryGetValue(action, out var scores) ||
+            !scores.TryGetValue(context.Target.Unit, out var trace) ||
+            !memory.Scores.TryGetValue(bestAction, out var bestScores) ||
+            !bestScores.TryGetValue(bestTarget, out var bestTrace)) return score > bestScore;
+        // Restrict the priority to scored offensive choices; do not override a
+        // heal, self-buff, or other action that does not use our target scores.
+        return TargetingPolicy.PrefersTarget(score, bestScore,
+            trace.PrioritizedUnconscious, bestTrace.PrioritizedUnconscious);
+    }
 
     private static IEnumerable<DefenseKind> RelevantDefenses(IEnumerable<AttackAssessment> profiles) =>
         profiles.SelectMany(profile => new[] { profile.ArmorDefense, profile.SaveDefense })
@@ -1444,7 +1479,10 @@ internal static partial class TargetingState
         // current sight. Visibility is not awareness: keep known opponents for
         // pursuit without discovering unknown units. Native action eligibility,
         // targeting, range/LOS and complete-route checks still run separately.
-        return target != null && target.IsInCombat && target.State.IsConscious &&
+        return target != null && target.IsInCombat && !target.State.IsDead &&
+               (target.State.IsConscious || TargetingPolicy.PrefersUnconscious(
+                   ArdubsEnemyIntelligenceMain.Settings.PrioritizeUnconsciousTargets,
+                   target.State.IsUnconscious, target.State.IsDead, target.State.HasCondition(UnitCondition.Sleeping))) &&
                actor.IsEnemy(target) && actor.Memory.Contains(target) &&
                SleepingTargetBlocker(actor, target) == null;
     }
@@ -1519,10 +1557,12 @@ internal static partial class TargetingState
         private readonly string[] Terms;
         private readonly SquishResult SingleAttack;
         private string DistanceDescription = "pending game path evaluation";
+        internal bool PrioritizedUnconscious;
         internal decimal ModifiedScore => Breakdown.Score;
         internal string[] Details => new[]
         {
-            Breakdown.Describe(Terms[0], Terms[1], Terms[2], Terms[3], DistanceDescription)
+            Breakdown.Describe(Terms[0], Terms[1], Terms[2], Terms[3], DistanceDescription) +
+                (PrioritizedUnconscious ? "\nPriority: unconscious target preferred; scores rank targets within each priority group" : "")
         };
 
         internal ScoreTrace(TargetScoreBreakdown breakdown, string[] terms, SquishResult singleAttack)
