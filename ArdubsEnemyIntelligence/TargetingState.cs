@@ -25,8 +25,16 @@ internal static partial class TargetingState
     // Do not advance the game's combat RNG merely because an AI score was inspected.
     private static readonly Random Random = new Random();
 
-    internal static void Reset()
+    private static string LastMemoryResetReason = "mod initialized";
+
+    internal static void Reset() => ResetFor("unspecified reset");
+
+    internal static void ResetFor(string reason)
     {
+        LastMemoryResetReason = reason;
+        if (Enemies.Count > 0 && ArdubsEnemyIntelligenceMain.Settings?.ShowKnowledgeInHoverInspector == true &&
+            ArdubsEnemyIntelligenceMain.Settings.UmmLogging && ArdubsEnemyIntelligenceMain.ModEntry != null)
+            ArdubsEnemyIntelligenceMain.ModEntry.Logger.Log($"AI memory reset: {reason}; cleared {Enemies.Count} unit memories.");
         TouchDeliveryPath.Clear();
         ReinforcementDetection.Reset();
         Enemies.Clear();
@@ -578,6 +586,20 @@ internal static partial class TargetingState
         var state = new PathScoreState(action, context);
         memory!.ActivePathScore = state;
         return state;
+    }
+
+    internal static void RejectAbilityApproach(AiAction action, DecisionContext context, string reason)
+    {
+        context.CurrentScore = 0m;
+        if (CurrentMemory(context.Unit) is { } memory && context.Target?.Unit is { } target)
+        {
+            if (memory.Scores.TryGetValue(action, out var scores) && scores.TryGetValue(target, out var trace))
+            {
+                trace.SetDistance(0m, $"Unavailable[{reason} => 0]");
+                RememberCalculation(memory, action, target, trace);
+            }
+            RecordSkipped(memory, action, target, reason + "; Score[0]");
+        }
     }
 
     internal static bool UsesDistance(AiAction action, DecisionContext context) =>

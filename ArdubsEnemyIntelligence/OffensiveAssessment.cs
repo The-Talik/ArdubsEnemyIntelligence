@@ -48,6 +48,13 @@ internal static class OffensiveAssessment
 
     internal static Snapshot Read(UnitEntityData unit)
     {
+        var started = PerformanceDiagnostics.Start();
+        try { return ReadWeapons(unit); }
+        finally { AiPerformanceDiagnostics.End(PerformanceDiagnostics.Stage.WeaponAssessment, started, target: unit); }
+    }
+
+    private static Snapshot ReadWeapons(UnitEntityData unit)
+    {
         var hits = new List<Hit>();
         foreach (var info in UnitAttack.EnumerateFullAttack(unit))
         {

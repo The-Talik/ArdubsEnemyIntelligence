@@ -19,6 +19,16 @@ internal static class PerformanceDiagnostics
         FlyingVisual,
         CombatLogWrite,
         Reinforcements,
+        AiTurnPreparation,
+        AiActorScore,
+        AiTargetScore,
+        AiPathScore,
+        CustomTargetScore,
+        WeaponAssessment,
+        AttackObservation,
+        BodySnapshot,
+        PathPreparation,
+        PreviewSearch,
         Count
     }
 
@@ -31,6 +41,30 @@ internal static class PerformanceDiagnostics
     private static long slowFrames;
     private static double totalFrameMs;
     private static double maximumFrameMs;
+    private static long nextSlowReport;
+    private static int slowReportsRemaining;
+
+    // At most three contextual slow-call reports
+    // per ten seconds, independently of the aggregated timing counters.
+    internal static bool TakeSlowReport(long start, out double milliseconds)
+    {
+        milliseconds = 0;
+        if (start == 0 || ArdubsEnemyIntelligenceMain.Settings?.ProfileCursorPerformance != true) return false;
+        var now = Stopwatch.GetTimestamp();
+        milliseconds = (now - start) * 1000.0 / Stopwatch.Frequency;
+        if (milliseconds < 100) return false;
+        lock (Sync)
+        {
+            if (now >= nextSlowReport)
+            {
+                nextSlowReport = now + Stopwatch.Frequency * 10;
+                slowReportsRemaining = 3;
+            }
+            if (slowReportsRemaining == 0) return false;
+            slowReportsRemaining--;
+            return true;
+        }
+    }
 
     internal static long Start() => ArdubsEnemyIntelligenceMain.Settings?.ProfileCursorPerformance == true
         ? Stopwatch.GetTimestamp() : 0;

@@ -43,6 +43,10 @@ There are no required gameplay-mod dependencies. I recommend playing my Ardub's 
   cramped encounters, mounts, large creatures, and unusual movement deserve
   particular caution.  I'm still tweaking this, so if you run into any issues with specific encounters, please let me know.
 
+## Source code
+
+[GitHub repository](https://github.com/The-Talik/ArdubsEnemyIntelligence)
+
 ## License
 
 Ardub's Enemy Intelligence's original code and documentation are available

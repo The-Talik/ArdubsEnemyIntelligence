@@ -238,6 +238,7 @@ public sealed class Settings : UnityModManager.ModSettings
 
     public void Draw()
     {
+        var helpArea = GUILayoutUtility.GetRect(0f, 0f, GUILayout.ExpandWidth(true));
         DrawSection("Intelligence", () =>
         {
             DrawSubheading("Scope");
@@ -250,6 +251,7 @@ public sealed class Settings : UnityModManager.ModSettings
             PrioritizeUnconsciousTargets = GUILayout.Toggle(PrioritizeUnconsciousTargets,
                 PathOption("Prioritize unconscious targets", settings => settings.PrioritizeUnconsciousTargets,
                     "When reassessing, managed AI prefers eligible unconscious opponents over conscious ones. Risk/Squish/Dist still ranks targets within each group. Keeps attacking a target that falls unconscious; death still releases it. Sleeping-target protections and player commands are unchanged. Defaults: WotR Off / Mod Off / PnP On."));
+            DrawDescription("Sleeping-target protection still takes precedence.");
             FixAttackOfOpportunityAwareness = GUILayout.Toggle(FixAttackOfOpportunityAwareness,
                 new GUIContent("Fix AoO awareness check (Default On)",
                     "In turn-based combat, the attacker must know about the provoking unit, not vice versa. Being unaware of an attacker no longer prevents that attacker's opportunity attack. Applies to both sides, including player characters. Native reach, concealment, reaction limits, conditions, and movement exemptions are unchanged. Off restores the vanilla awareness check."));
@@ -261,7 +263,9 @@ public sealed class Settings : UnityModManager.ModSettings
                 ref reinforcementRangeMultiplierText, 2f, 1f, 10f);
             GUILayout.Space(8);
             DrawSubheading("Learning");
-            DrawDescription("Values are Intelligence scores: 0% chance at or below the 0% value; 100% chance at or above the 100% value.");
+            DrawDescription("The two values are Intelligence scores. Raising these thresholds makes knowledge harder to obtain. " +
+                "These settings affect what the AI knows; Attack Preferences affect how it uses that knowledge.");
+            DrawDescription("Example: With 0% at Intelligence 15 and 100% at Intelligence 25, Intelligence 20 gives approximately 50% success.");
             DrawIntelligenceOptions();
             GUILayout.Space(8);
             DrawSubheading("Attack Preferences");
@@ -274,7 +278,9 @@ public sealed class Settings : UnityModManager.ModSettings
             ShowKnowledgeInHoverInspector = GUILayout.Toggle(ShowKnowledgeInHoverInspector,
                 new GUIContent("Show AI knowledge in hover and expanded inspectors (Default Off)",
                     "Shows the inspected unit's stored assessments and latest Risk / Squish / Dist calculation for each other combatant in the hover tooltip and click-to-expand info window. Unknown and not assessed are distinct. Read-only: inspecting never teaches the AI or recalculates scores. Reopen the inspector to update the snapshot."));
+            DrawDescription("Shows stored AI knowledge and the latest recorded calculation; opening it does not teach the AI anything.");
         });
+        DrawHoverHelp(helpArea);
     }
 
     private static void DrawSection(string heading, Action content)
@@ -297,14 +303,43 @@ public sealed class Settings : UnityModManager.ModSettings
         }
     }
 
-    private static void DrawSubheading(string heading) =>
-        GUILayout.Label(heading, new GUIStyle(GUI.skin.label) { fontStyle = FontStyle.Bold });
+    private static void DrawSubheading(string heading, string? tooltip = null) =>
+        GUILayout.Label(new GUIContent(heading, tooltip),
+            new GUIStyle(GUI.skin.label) { fontStyle = FontStyle.Bold, wordWrap = true });
 
     private static void DrawDescription(string description)
     {
         var style = new GUIStyle(GUI.skin.label) { wordWrap = true };
         style.normal.textColor = new Color(0.67f, 0.78f, 0.84f);
         GUILayout.Label(description, style);
+    }
+
+    private static bool DrawExplainedToggle(bool value, GUIContent content, string description)
+    {
+        var result = GUILayout.Toggle(value, content);
+        DrawDescription(description);
+        return result;
+    }
+
+    private static void DrawHoverHelp(Rect helpArea)
+    {
+        if (Event.current.type != EventType.Repaint || string.IsNullOrEmpty(GUI.tooltip)) return;
+        var style = new GUIStyle(GUI.skin.box)
+        {
+            wordWrap = true,
+            alignment = TextAnchor.UpperLeft,
+            padding = new RectOffset(8, 8, 6, 6)
+        };
+        style.normal.textColor = Color.white;
+        var content = new GUIContent(GUI.tooltip);
+        var width = Mathf.Min(480f, Mathf.Max(160f, helpArea.width - 16f));
+        var height = style.CalcHeight(content, width);
+        var mouse = GUIUtility.GUIToScreenPoint(Event.current.mousePosition);
+        var screenY = mouse.y >= height + 24f ? mouse.y - height - 12f : mouse.y + 22f;
+        var position = GUIUtility.ScreenToGUIPoint(new Vector2(mouse.x + 16f,
+            Mathf.Clamp(screenY, 8f, Mathf.Max(8f, Screen.height - height - 8f))));
+        position.x = Mathf.Clamp(position.x, helpArea.x + 8f, Mathf.Max(helpArea.x + 8f, helpArea.xMax - width - 8f));
+        GUI.Box(new Rect(position.x, position.y, width, height), content, style);
     }
 
     private void DrawScope()
@@ -317,7 +352,7 @@ public sealed class Settings : UnityModManager.ModSettings
             "Also use improved targeting for non-player-controlled friendly NPCs, including neutral-faction members of friendly combat groups. These NPCs never directly attack sleeping opponents. Party members, pets, allied summons and unrelated neutrals stay vanilla."));
         if (oldEnemies != ApplyToEnemies || oldAllies != ApplyToAlliedNpcs)
         {
-            TargetingState.Reset();
+            TargetingState.ResetFor("intelligence scope settings changed");
             RefreshBodyRules();
         }
     }
@@ -326,6 +361,7 @@ public sealed class Settings : UnityModManager.ModSettings
     {
         var previousEnabled = GUI.enabled;
         GUI.enabled = previousEnabled && ModEnabled;
+        DrawDescription("Defaults are shown in order: WotR / Mod / PnP.");
         GUILayout.BeginHorizontal();
         if (GUILayout.Button(new GUIContent("WotR Defaults", "Disable pathfinding overrides, footprint displays, and unconscious-target priority. Other AI settings and logging are unchanged.")))
             ApplyPathfindingPreset(PathfindingPreset.Wotr);
@@ -334,45 +370,53 @@ public sealed class Settings : UnityModManager.ModSettings
         if (GUILayout.Button(new GUIContent("PnP Defaults", "Closest supported Pathfinder 1e settings, not full tabletop rules. Enables unconscious-target priority. No friendly stopping, including five-foot steps. No squeezing/Acrobatics or hidden-creature collision system.")))
             ApplyPathfindingPreset(PathfindingPreset.Pnp);
         GUILayout.EndHorizontal();
+        DrawDescription("WotR Defaults resets the pathfinding preset, not the entire mod. The presets also change unconscious-target priority.");
         var oldBodyBlocking = EnableBodyBlocking;
         EnableBodyBlocking = GUILayout.Toggle(EnableBodyBlocking, PathOption("Enable combat body blocking",
             settings => settings.EnableBodyBlocking,
             "Turn-based combat only, for party members and NPCs. Inactive when both AI scope options are off."));
         if (oldBodyBlocking != EnableBodyBlocking) RefreshBodyRules();
         GUI.enabled = previousEnabled && BodyBlockingEnabled;
-        BlockHostilePassage = GUILayout.Toggle(BlockHostilePassage, PathOption(
-            "Block passage through visible enemies", settings => settings.BlockHostilePassage));
+        BlockHostilePassage = DrawExplainedToggle(BlockHostilePassage, PathOption(
+            "Block passage through visible enemies", settings => settings.BlockHostilePassage),
+            "Uses enemies visible to the moving unit. Does not reveal hidden creatures.");
         AllowAlliedPassage = !GUILayout.Toggle(!AllowAlliedPassage, PathOption("Block passage through allies",
             settings => !settings.AllowAlliedPassage,
             "Unchecked preserves normal friendly passage. Friendly five-foot-step exceptions can bypass this restriction; charges block allies when charge blocking is enabled."));
-        IgnoreFriendlyBlockingOnFiveFootStep = GUILayout.Toggle(IgnoreFriendlyBlockingOnFiveFootStep,
+        IgnoreFriendlyBlockingOnFiveFootStep = DrawExplainedToggle(IgnoreFriendlyBlockingOnFiveFootStep,
             PathOption("Ignore friendly blocking during a 5 ft step",
                 settings => settings.IgnoreFriendlyBlockingOnFiveFootStep,
-                "The Mod Defaults preset enables this; PnP disables it. Native five-foot steps may pass through and stop inside friendly space. Hostile blocking and the native step range remain unchanged."));
+                "The Mod Defaults preset enables this; PnP disables it. Native five-foot steps may pass through and stop inside friendly space. Hostile blocking and the native step range remain unchanged."),
+            "Allows both passage through and stopping inside friendly space during a five-foot step.");
         AllowFriendlyStoppingOverlap = GUILayout.Toggle(AllowFriendlyStoppingOverlap,
             PathOption("Allow stopping in friendly occupied space",
                 settings => settings.AllowFriendlyStoppingOverlap,
                 "Allows ending movement/turns overlapping allies, while enemies retain occupied-endpoint protection. Ordinary friendly passage still follows its separate setting."));
-        AllowFlyingEnemyPassage = GUILayout.Toggle(AllowFlyingEnemyPassage, PathOption("Allow flying units to pass through enemies",
+        AllowFlyingEnemyPassage = DrawExplainedToggle(AllowFlyingEnemyPassage, PathOption("Allow flying units to pass through enemies",
             settings => settings.AllowFlyingEnemyPassage,
-            "Uses the active Flying mechanics feature. Passage is allowed, but overlapping stopping positions remain prohibited when that setting is enabled."));
-        ShowFlyingPassageVisual = GUILayout.Toggle(ShowFlyingPassageVisual, PathOption("Show flying-passage visual",
+            "Uses the active Flying mechanics feature. Passage is allowed, but overlapping stopping positions remain prohibited when that setting is enabled."),
+            "Requires the game's active Flying feature. Wings or appearance alone do not qualify. Overlapping stops still follow the stopping rules.");
+        ShowFlyingPassageVisual = DrawExplainedToggle(ShowFlyingPassageVisual, PathOption("Show flying-passage visual",
             settings => settings.ShowFlyingPassageVisual,
-            "Marks bypassed enemy footprints in pale blue and smoothly lifts only the rendered model while a mechanically flying unit crosses them."));
-        IgnoreDownedUnitSpace = GUILayout.Toggle(IgnoreDownedUnitSpace, PathOption("Allow passage and stopping on sleeping/downed units",
+            "Marks bypassed enemy footprints in pale blue and smoothly lifts only the rendered model while a mechanically flying unit crosses them."),
+            "Visual only. Does not grant flight or change movement permissions.");
+        IgnoreDownedUnitSpace = DrawExplainedToggle(IgnoreDownedUnitSpace, PathOption("Allow passage and stopping on sleeping/downed units",
             settings => settings.IgnoreDownedUnitSpace,
-            "Sleeping and unconscious-condition units do not occupy space. Conscious prone units still do. Dead and HP-unconscious units remain excluded regardless of this option."));
-        PreventStoppingOverlap = GUILayout.Toggle(PreventStoppingOverlap, PathOption(
-            "Prevent overlapping stopping positions", settings => settings.PreventStoppingOverlap));
+            "Sleeping and unconscious-condition units do not occupy space. Conscious prone units still do. Dead and HP-unconscious units remain excluded regardless of this option."),
+            "Conscious prone units still occupy space. Sleeping and unconscious units can be ignored.");
+        PreventStoppingOverlap = DrawExplainedToggle(PreventStoppingOverlap, PathOption(
+            "Prevent overlapping stopping positions", settings => settings.PreventStoppingOverlap),
+            "Passing through a unit and stopping inside its footprint are separate rules.");
         BodyBlockingMovementGuard = GUILayout.Toggle(BodyBlockingMovementGuard, PathOption("Check body clearance during movement",
             settings => settings.BodyBlockingMovementGuard,
             "Safety check for changed occupants and precomputed paths. Disabling leaves planning/simulation checks only."));
         PreserveSpecialBodyMovement = !GUILayout.Toggle(!PreserveSpecialBodyMovement, PathOption("Apply blocking to special/incorporeal/swarm units",
             settings => !settings.PreserveSpecialBodyMovement,
             "Unchecked preserves native movement exemptions. Checked opts these units into the mod's body rules."));
-        BodyBlockingCharges = GUILayout.Toggle(BodyBlockingCharges, PathOption("Also apply to charges",
+        BodyBlockingCharges = DrawExplainedToggle(BodyBlockingCharges, PathOption("Also apply to charges",
             settings => settings.BodyBlockingCharges,
-            "Enabled by Mod Defaults and PnP Defaults. Forced movement, teleportation and active cutscenes always remain native."));
+            "Enabled by Mod Defaults and PnP Defaults. Ordinary Charge uses the same body rules during target selection and movement. Other forced movement, teleportation and active cutscenes retain native behavior."),
+            "Requires a clear straight lane to the attack position, accounting for weapon reach. Ordinary charges obey body blocking; teleport charges retain their special movement.");
         GUI.enabled = previousEnabled && ModEnabled;
         ShowDestinationFootprint = GUILayout.Toggle(ShowDestinationFootprint, PathOption("Show character footprint at destination pin",
             settings => settings.ShowDestinationFootprint,
@@ -382,6 +426,7 @@ public sealed class Settings : UnityModManager.ModSettings
 
     private void DrawLogging()
     {
+        DrawDescription("Learning and pathfinding details need an enabled logging destination.");
         InGameLogging = GUILayout.Toggle(InGameLogging, "Show targeting details in the in-game combat log (Default On)");
         UmmLogging = GUILayout.Toggle(UmmLogging, "Write targeting details to the UMM log (Default On)");
         ShowLearningInLog = GUILayout.Toggle(ShowLearningInLog, "Show learning in log (Default On)");
@@ -390,11 +435,15 @@ public sealed class Settings : UnityModManager.ModSettings
             new GUIContent("Log reinforcement detection checks to UMM (Default On)",
                 "Requires UMM logging. Records scanner activity, nearby inactive/unrevealed units, and reasons waiting enemies were not alerted. Repeated details are throttled; no extra route searches or in-game messages."));
         ProfileCursorPerformance = GUILayout.Toggle(ProfileCursorPerformance,
-            "Profile cursor/pathfinding timings in UMM log (Default Off)");
+            "Profile AI/cursor/pathfinding timings in UMM log (Default Off)");
     }
 
     private void DrawWeighting()
     {
+        DrawDescription("These controls change targeting preferences. The AI uses its learned assessments to estimate how dangerous a character is " +
+            "and whether it can hurt them. An easier-to-damage target can be preferred even when another appears more dangerous. " +
+            "These factors are combined into a single Risk * Squish * Distance score. The scores rank targets for each action and can also affect " +
+            "which action wins. For example, increasing Caster Threat makes the AI treat your casters as a higher threat.");
         DrawWeight("Caster threat", "Higher makes recognized casters more attractive targets, even with poor melee.", ref DefaultCasterThreatMultiplier,
             ref CasterThreatMultiplier, ref casterThreatMultiplierText);
         DrawWeight("Physical threat", "Scales weapon danger without scaling the standalone caster threat.", ref DefaultPhysicalThreatMultiplier,
@@ -406,66 +455,86 @@ public sealed class Settings : UnityModManager.ModSettings
         DrawWeight("Stat damage / drain threat", "Scales independently learned ability damage, drain and negative levels.", ref DefaultStatDrainThreatMultiplier,
             ref StatDrainThreatMultiplier, ref statDrainThreatMultiplierText);
         DrawWeight("Risk importance", "Higher favors dangerous targets more strongly; 0 removes this preference.", ref DefaultRiskImportance,
-            ref RiskImportance, ref riskImportanceText);
+            ref RiskImportance, ref riskImportanceText, description: "How dangerous the target appears.");
         DrawWeight("Squish importance", "Higher favors easier-to-damage targets more strongly; 0 removes this preference.", ref DefaultSquishImportance,
-            ref SquishImportance, ref squishImportanceText);
+            ref SquishImportance, ref squishImportanceText, description: "How vulnerable the target appears to this particular attack.");
         DrawWeight("Remaining HP importance", "Favors wounded targets for HP-damaging attacks. Full HP is neutral; half HP gives 1.33 before weighting. 0 disables this preference. Control/drain-only abilities are unchanged.", ref DefaultHitPointsImportance,
             ref HitPointsImportance, ref hitPointsImportanceText);
         DrawWeight("Distance importance", "Higher penalizes movement, delays and opportunity risk more strongly; 0 removes this preference.", ref DefaultDistanceImportance,
-            ref DistanceImportance, ref distanceImportanceText);
-        DrawDescription("Importance uses powers around neutral 1. Impossible/zero scores remain zero. Type a larger value to extend a slider.");
+            ref DistanceImportance, ref distanceImportanceText,
+            description: "The movement, delay, and opportunity-attack costs of using this action against the target.");
     }
 
     private void DrawIntelligenceOptions()
     {
         DrawRange("Reassessment chance", 1, 20, ref DefaultReassessmentRange,
             ref ReassessmentMinimum, ref ReassessmentMaximum,
-            ref reassessmentMinimumText, ref reassessmentMaximumText);
+            ref reassessmentMinimumText, ref reassessmentMaximumText,
+            "Chance to reconsider a valid target at the beginning of a turn.");
+        GUILayout.Space(8);
+        DrawSubheading("Offensive assessment", "The enemy assessing your character's offensive capabilities.");
         DrawRange("Strength knowledge", 1, 10, ref DefaultStrengthRange,
             ref StrengthMinimum, ref StrengthMaximum,
-            ref strengthMinimumText, ref strengthMaximumText);
+            ref strengthMinimumText, ref strengthMaximumText,
+            "A basic estimate of physical danger. Also provides a fallback when attack bonus or weapon damage is unknown.");
         DrawRange("Attack bonus knowledge", 5, 18, ref DefaultAttackBonusRange,
             ref AttackBonusMinimum, ref AttackBonusMaximum,
-            ref attackBonusMinimumText, ref attackBonusMaximumText);
+            ref attackBonusMinimumText, ref attackBonusMaximumText,
+            "Recognizes how accurately the target attacks, separately from how much damage it deals.");
         DrawRange("Damage knowledge", 8, 22, ref DefaultDamageRange,
             ref DamageMinimum, ref DamageMaximum,
-            ref damageMinimumText, ref damageMaximumText);
+            ref damageMinimumText, ref damageMaximumText,
+            "Estimates ordinary weapon damage.");
         DrawRange("Sneak/precision knowledge", 10, 25, ref DefaultSneakRange,
             ref SneakMinimum, ref SneakMaximum,
-            ref sneakMinimumText, ref sneakMaximumText);
+            ref sneakMinimumText, ref sneakMaximumText,
+            "Recognizes potential precision damage.");
         DrawRange("Elemental/enchantment knowledge", 8, 22, ref DefaultExtraDamageRange,
             ref ExtraDamageMinimum, ref ExtraDamageMaximum,
-            ref extraDamageMinimumText, ref extraDamageMaximumText);
+            ref extraDamageMinimumText, ref extraDamageMaximumText,
+            "Recognizes additional damage carried by attacks, such as fire or cold from weapons.");
         DrawRange("Stat damage/drain & negative levels", 10, 25, ref DefaultStatDrainRange,
             ref StatDrainMinimum, ref StatDrainMaximum,
-            ref statDrainMinimumText, ref statDrainMaximumText);
+            ref statDrainMinimumText, ref statDrainMaximumText,
+            "Recognizes attacks that weaken abilities or drain levels (e.g., a Shadow's Strength damage).");
         DrawRange("Attack frequency & criticals", 8, 22, ref DefaultRoutineRange,
             ref RoutineMinimum, ref RoutineMaximum,
-            ref routineMinimumText, ref routineMaximumText);
-        DrawRange("Damage/spell immunity knowledge", 10, 25, ref DefaultDamageResponseRange,
-            ref DamageResponseMinimum, ref DamageResponseMaximum,
-            ref damageResponseMinimumText, ref damageResponseMaximumText);
+            ref routineMinimumText, ref routineMaximumText,
+            "Recognizes the target's number of attacks and critical-hit potential.");
         DrawRange("Caster recognition", 5, 16, ref DefaultCasterRange,
             ref CasterMinimum, ref CasterMaximum,
-            ref casterMinimumText, ref casterMaximumText);
+            ref casterMinimumText, ref casterMaximumText,
+            "Recognizes whether the target is a spellcaster.");
         DrawRange("Caster level knowledge", 10, 25, ref DefaultCasterLevelRange,
             ref CasterLevelMinimum, ref CasterLevelMaximum,
-            ref casterLevelMinimumText, ref casterLevelMaximumText);
+            ref casterLevelMinimumText, ref casterLevelMaximumText,
+            "Estimates the target's caster level (highest, if they have more than one).");
+        GUILayout.Space(8);
+        DrawSubheading("Defensive assessment", "The enemy assessing your character's defensive capabilities.");
         DrawRange("AC knowledge", 10, 25, ref DefaultArmorClassRange,
             ref ArmorClassMinimum, ref ArmorClassMaximum,
-            ref armorClassMinimumText, ref armorClassMaximumText);
+            ref armorClassMinimumText, ref armorClassMaximumText,
+            "Learns the target's Armor Class relevant to the proposed attack.");
         DrawRange("Touch AC knowledge", 10, 25, ref DefaultTouchArmorClassRange,
             ref TouchArmorClassMinimum, ref TouchArmorClassMaximum,
-            ref touchArmorClassMinimumText, ref touchArmorClassMaximumText);
+            ref touchArmorClassMinimumText, ref touchArmorClassMaximumText,
+            "Learns the target's touch AC relevant to the proposed attack.");
         DrawRange("Saving throw knowledge", 10, 25, ref DefaultSavingThrowRange,
             ref SavingThrowMinimum, ref SavingThrowMaximum,
-            ref savingThrowMinimumText, ref savingThrowMaximumText);
+            ref savingThrowMinimumText, ref savingThrowMaximumText,
+            "Learns the target's saving throws relevant to the proposed spell.");
+        DrawRange("Damage/spell immunity knowledge", 10, 25, ref DefaultDamageResponseRange,
+            ref DamageResponseMinimum, ref DamageResponseMaximum,
+            ref damageResponseMinimumText, ref damageResponseMaximumText,
+            "Recognizes supported protections relevant to the proposed attack (e.g., Death Ward against energy drain).");
         DrawRange("Condition vulnerability knowledge", 5, 15, ref DefaultConditionVulnerabilityRange,
             ref ConditionVulnerabilityMinimum, ref ConditionVulnerabilityMaximum,
-            ref conditionVulnerabilityMinimumText, ref conditionVulnerabilityMaximumText);
+            ref conditionVulnerabilityMinimumText, ref conditionVulnerabilityMaximumText,
+            "Recognizes defensive openings caused by conditions such as paralysis or being prone.");
         DrawRange("Remaining HP knowledge", 5, 15, ref DefaultHitPointsRange,
             ref HitPointsMinimum, ref HitPointsMaximum,
-            ref hitPointsMinimumText, ref hitPointsMaximumText);
+            ref hitPointsMinimumText, ref hitPointsMaximumText,
+            "Recognizes how wounded a target is.");
     }
 
     internal enum PathfindingPreset { Wotr, Reset, Pnp }
@@ -566,12 +635,12 @@ public sealed class Settings : UnityModManager.ModSettings
 
     private static void DrawRange(string name, int defaultMinimum, int defaultMaximum,
         ref bool useDefault, ref int minimum, ref int maximum,
-        ref string? minimumText, ref string? maximumText)
+        ref string? minimumText, ref string? maximumText, string? description = null)
     {
         GUILayout.BeginHorizontal(GUILayout.ExpandWidth(true));
         var labelStyle = new GUIStyle(GUI.skin.label) { wordWrap = false };
         var toggleStyle = new GUIStyle(GUI.skin.toggle) { wordWrap = false };
-        GUILayout.Label($"{name} (Default {defaultMinimum}-{defaultMaximum})", labelStyle,
+        GUILayout.Label(new GUIContent($"{name} (Default {defaultMinimum}-{defaultMaximum})", description), labelStyle,
             GUILayout.ExpandWidth(true));
         useDefault = GUILayout.Toggle(useDefault, "Default", toggleStyle,
             GUILayout.Width(ControlWidth(toggleStyle, "Default")));
@@ -603,6 +672,7 @@ public sealed class Settings : UnityModManager.ModSettings
             GUI.enabled = wasEnabled;
             GUILayout.EndHorizontal();
         }
+        if (description != null) DrawDescription(description);
         if (useDefault)
         {
             return;
@@ -640,7 +710,7 @@ public sealed class Settings : UnityModManager.ModSettings
 
     private static void DrawWeight(string label, string explanation, ref bool useDefault,
         ref float value, ref string? text, float defaultValue = 1f, float minimumValue = 0f,
-        float sliderMaximum = 3f)
+        float sliderMaximum = 3f, string? description = null)
     {
         var labelStyle = new GUIStyle(GUI.skin.label) { wordWrap = false };
         var toggleStyle = new GUIStyle(GUI.skin.toggle) { wordWrap = false };
@@ -672,6 +742,7 @@ public sealed class Settings : UnityModManager.ModSettings
             GUI.enabled = wasEnabled;
             GUILayout.EndHorizontal();
         }
+        if (description != null) DrawDescription(description);
         if (useDefault) return;
         text = entered;
         if (float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) &&

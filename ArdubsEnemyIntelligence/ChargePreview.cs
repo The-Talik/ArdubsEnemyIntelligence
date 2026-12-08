@@ -5,19 +5,38 @@ using HarmonyLib;
 using Kingmaker;
 using Kingmaker.Blueprints;
 using Kingmaker.EntitySystem.Entities;
+using Kingmaker.Localization;
 using Kingmaker.TurnBasedMode;
 using Kingmaker.UnitLogic.Abilities.Components;
 using Kingmaker.UnitLogic.Commands;
+using Kingmaker.Utility;
 using Kingmaker.View;
 using UnityEngine;
 
 namespace ArdubsEnemyIntelligence;
 
-// Native charge execution already stops at weapon reach. Its preview instead
-// supplies a fixed 0.3m radius, placing the footprint inside the target. Correct
-// only the preview argument; never change the actual charge path or attack.
+// Keep ordinary charge targeting and its preview consistent with the native
+// straight route and weapon reach. Special charge/overrun components retain
+// their own movement and targeting rules.
 internal static class ChargePreview
 {
+    [HarmonyPatch(typeof(AbilityCustomCharge), "CheckTargetRestriction")]
+    private static class ChargeLane
+    {
+        [HarmonyPostfix]
+        private static void Postfix(UnitEntityData __0, TargetWrapper __1, ref LocalizedString __2, ref bool __result)
+        {
+            if (!__result || __1?.Unit is not { } target) return;
+            try
+            {
+                if (BodyBlocking.ChargeRouteAllowed(__0, target)) return;
+                __result = false;
+                __2 = Kingmaker.Blueprints.Root.BlueprintRoot.Instance.LocalizedTexts.Reasons.ObstacleBetweenCasterAndTarget;
+            }
+            catch (Exception exception) { ArdubsEnemyIntelligenceMain.ModEntry.Logger.Error("Charge lane: " + exception); }
+        }
+    }
+
     internal static float ApproachRadius(float original, UnitEntityData? caster, UnitEntityData? target)
     {
         if (!ArdubsEnemyIntelligenceMain.Settings.ModEnabled || caster?.View == null || target?.View == null)

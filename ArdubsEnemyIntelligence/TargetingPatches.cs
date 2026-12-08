@@ -32,6 +32,14 @@ internal static class TargetingPatches
         }
     }
 
+    private static void TimedGuard(PerformanceDiagnostics.Stage stage, Action action,
+        UnitEntityData? actor = null, UnitEntityData? target = null, AiAction? aiAction = null)
+    {
+        var started = PerformanceDiagnostics.Start();
+        try { Guard(action); }
+        finally { AiPerformanceDiagnostics.End(stage, started, actor, target, aiAction); }
+    }
+
     private static bool Guard(Func<bool> action)
     {
         try
@@ -51,11 +59,11 @@ internal static class TargetingPatches
         [HarmonyPrefix]
         private static void Prefix(TurnController __instance)
         {
-            Guard(() =>
+            TimedGuard(PerformanceDiagnostics.Stage.AiTurnPreparation, () =>
             {
                 TargetingState.BeginTurn(__instance, __instance.Rider);
                 TargetingState.BeginTurn(__instance, __instance.Mount);
-            });
+            }, __instance.Rider ?? __instance.Mount);
         }
     }
 
@@ -65,7 +73,7 @@ internal static class TargetingPatches
         [HarmonyPrefix]
         private static void Prefix()
         {
-            TargetingState.Reset();
+            TargetingState.ResetFor("turn-based controller Start");
         }
     }
 
@@ -75,7 +83,7 @@ internal static class TargetingPatches
         [HarmonyPostfix]
         private static void Postfix()
         {
-            TargetingState.Reset();
+            TargetingState.ResetFor("turn-based controller Stop");
         }
     }
 
@@ -85,7 +93,7 @@ internal static class TargetingPatches
         [HarmonyPrefix]
         private static void Prefix()
         {
-            TargetingState.Reset();
+            TargetingState.ResetFor("turn-based controller HandleCombatStart");
         }
     }
 
@@ -95,7 +103,7 @@ internal static class TargetingPatches
         [HarmonyPostfix]
         private static void Postfix()
         {
-            TargetingState.Reset();
+            TargetingState.ResetFor("turn-based controller Deactivate");
         }
     }
 
@@ -125,6 +133,8 @@ internal static class TargetingPatches
     {
         private sealed class TargetScoreState
         {
+            internal readonly long Started = PerformanceDiagnostics.Start();
+            internal AiAction? Action;
             internal bool RunOriginal;
             internal decimal? PreviousBest;
             internal bool UnconsciousScope;
@@ -135,7 +145,7 @@ internal static class TargetingPatches
         private static bool Prefix(AiAction __instance, DecisionContext context, out TargetScoreState __state)
         {
             // The game's Harmony 2.0.4 supports __state, but not __runOriginal.
-            var state = new TargetScoreState();
+            var state = new TargetScoreState { Action = __instance };
             state.RunOriginal = Guard(() =>
             {
                 if (!TargetingState.AllowTargetScore(__instance, context))
@@ -168,13 +178,13 @@ internal static class TargetingPatches
             RestoreBest(context, __state);
             if (__state.RunOriginal)
             {
-                Guard(() =>
+                TimedGuard(PerformanceDiagnostics.Stage.CustomTargetScore, () =>
                 {
                     if (TargetingState.UsesCustomScore(__instance, context))
                     {
                         TargetingState.ScoreAttack(__instance, context);
                     }
-                });
+                }, context.Unit, context.Target?.Unit, __instance);
             }
         }
 
@@ -182,6 +192,9 @@ internal static class TargetingPatches
         private static Exception? Finalizer(DecisionContext context, TargetScoreState? __state, Exception? __exception)
         {
             RestoreBest(context, __state);
+            if (__state != null)
+                AiPerformanceDiagnostics.End(PerformanceDiagnostics.Stage.AiTargetScore,
+                    __state.Started, context?.Unit, context?.Target?.Unit, __state.Action);
             return __exception;
         }
 
@@ -223,6 +236,7 @@ internal static class TargetingPatches
 
     private static void FinishActorScore(AiAction action, DecisionContext context, AIDebugScope scope)
     {
+        var started = PerformanceDiagnostics.Start();
         var best = context.BestScore;
         if (TargetingState.UsesCustomScore(action, context))
         {
@@ -235,6 +249,8 @@ internal static class TargetingPatches
         finally
         {
             context.BestScore = best;
+            AiPerformanceDiagnostics.End(PerformanceDiagnostics.Stage.AiActorScore,
+                started, context.Unit, context.Target?.Unit, action);
         }
     }
 
@@ -358,8 +374,13 @@ internal static class TargetingPatches
     {
         private sealed class RouteScope
         {
+            internal readonly long Started = PerformanceDiagnostics.Start();
+            internal AiAction? Action;
+            internal DecisionContext? Context;
             internal readonly DecisionContext? Previous = CompleteAttackRoutes.Current;
             internal TargetingState.PathScoreState? Score;
+            internal bool ManagedAbility;
+            internal bool RejectedBeforeSearch;
         }
 
         [HarmonyTranspiler]
@@ -384,16 +405,30 @@ internal static class TargetingPatches
         }
 
         [HarmonyPrefix]
-        private static void Prefix(AiAction __instance, DecisionContext context,
+        private static bool Prefix(AiAction __instance, DecisionContext context,
             out RouteScope __state)
         {
-            var scope = new RouteScope();
+            var scope = new RouteScope { Action = __instance, Context = context };
             __state = scope;
             CompleteAttackRoutes.Current = null;
-            Guard(() =>
+            return Guard(() =>
             {
+                if (CompleteAttackRoutes.ClearSelfApproach(context,
+                        ReferenceEquals(context.Unit, context.Target?.Unit) && TargetingState.IsManaged(context.Unit)) &&
+                    ArdubsEnemyIntelligenceMain.Settings.ShowBodyBlockingInLog)
+                    TargetingLog.Write($"AI path: {context.Unit.CharacterName}; " +
+                        $"{context.Ability?.Name ?? __instance.Blueprint.name}; self-targeted action discarded a stale candidate route");
+                scope.ManagedAbility = BodyBlocking.ManagesAbilityApproach(context);
+                if (scope.ManagedAbility && BodyBlocking.ImpossibleAbilityApproach(context) is { } reason)
+                {
+                    context.CurrentPath = null;
+                    TargetingState.RejectAbilityApproach(__instance, context, reason);
+                    scope.RejectedBeforeSearch = true;
+                    return false;
+                }
                 scope.Score = TargetingState.BeginPathScore(__instance, context);
-                if (scope.Score != null) CompleteAttackRoutes.Current = context;
+                if (scope.Score != null || scope.ManagedAbility) CompleteAttackRoutes.Current = context;
+                return true;
             });
         }
 
@@ -401,13 +436,24 @@ internal static class TargetingPatches
         private static void Postfix(RouteScope __state)
         {
             CompleteAttackRoutes.Current = __state.Previous;
-            Guard(() => TargetingState.FinishPathScore(__state.Score));
+            Guard(() =>
+            {
+                TargetingState.FinishPathScore(__state.Score);
+                if (!__state.RejectedBeforeSearch && __state.ManagedAbility && __state.Score == null &&
+                    BodyBlocking.AbilityRouteIssue(__state.Context!) is { } reason)
+                    TargetingState.RejectAbilityApproach(__state.Action!, __state.Context!, reason);
+            });
         }
 
         [HarmonyFinalizer]
         private static Exception? Finalizer(RouteScope? __state, Exception? __exception)
         {
-            if (__state != null) CompleteAttackRoutes.Current = __state.Previous;
+            if (__state != null)
+            {
+                CompleteAttackRoutes.Current = __state.Previous;
+                AiPerformanceDiagnostics.End(PerformanceDiagnostics.Stage.AiPathScore,
+                    __state.Started, __state.Context?.Unit, __state.Context?.Target?.Unit, __state.Action);
+            }
             return __exception;
         }
     }
@@ -416,7 +462,8 @@ internal static class TargetingPatches
     {
         // Native FixPathIfTooShort can replace a failed/one-point search with
         // an unchecked FakePath straight to the target. Never use that as proof
-        // of reachability for any of our scored attack or ability candidates.
+        // of reachability for scored attacks or any managed unit-targeted
+        // offensive ability, including area effects outside custom scoring.
         if (!CompleteAttackRoutes.PreserveSearchResult(context) &&
             !TouchDeliveryPath.IsManagedOffensiveCast(context))
             AiAction.FixPathIfTooShort(context, destination);
@@ -443,6 +490,7 @@ internal static class TargetingPatches
             {
                 Guard(() => BodyBlocking.RememberAttackOrigin(__0));
                 Guard(() => TargetingState.CommitCommand(__0));
+                Guard(() => BodyBlocking.LogAiAbilityCommand(__0));
                 try { TouchDeliveryPath.Remember(__0); }
                 catch (Exception exception)
                 {
@@ -526,7 +574,8 @@ internal static class TargetingPatches
                 return;
             }
 
-            Guard(() => TargetingState.ObserveCommand(command));
+            TimedGuard(PerformanceDiagnostics.Stage.AttackObservation, () => TargetingState.ObserveCommand(command),
+                command.Executor, command.TargetUnit, command.AiAction);
         }
     }
 
@@ -535,7 +584,8 @@ internal static class TargetingPatches
     {
         [HarmonyPostfix]
         private static void Postfix(RuleDealStatDamage __instance) =>
-            Guard(() => TargetingState.ObserveStatDamage(__instance));
+            TimedGuard(PerformanceDiagnostics.Stage.AttackObservation, () => TargetingState.ObserveStatDamage(__instance),
+                __instance.Initiator, __instance.Target);
     }
 
     [HarmonyPatch(typeof(RuleDrainEnergy), nameof(RuleDrainEnergy.OnTrigger))]
@@ -543,7 +593,8 @@ internal static class TargetingPatches
     {
         [HarmonyPostfix]
         private static void Postfix(RuleDrainEnergy __instance) =>
-            Guard(() => TargetingState.ObserveEnergyDrain(__instance));
+            TimedGuard(PerformanceDiagnostics.Stage.AttackObservation, () => TargetingState.ObserveEnergyDrain(__instance),
+                __instance.Initiator, __instance.Target);
     }
 
     [HarmonyPatch(typeof(UnitImpatienceController), nameof(UnitImpatienceController.OnEventDidTrigger),
@@ -553,7 +604,8 @@ internal static class TargetingPatches
         [HarmonyPostfix]
         private static void Postfix(RuleDealDamage evt)
         {
-            Guard(() => TargetingState.ObserveDamage(evt));
+            TimedGuard(PerformanceDiagnostics.Stage.AttackObservation, () => TargetingState.ObserveDamage(evt),
+                evt.Initiator, evt.Target);
         }
     }
 }

@@ -4,12 +4,14 @@ using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using Kingmaker.AI;
+using Kingmaker.Blueprints;
 using Kingmaker.EntitySystem.Entities;
 using Kingmaker.Settings;
 using Kingmaker.TurnBasedMode;
 using Kingmaker.TurnBasedMode.Controllers;
 using Kingmaker.TurnBasedMode.Pathfinding;
 using Kingmaker.UnitLogic;
+using Kingmaker.UnitLogic.Abilities.Components;
 using Kingmaker.UnitLogic.Commands;
 using Kingmaker.UnitLogic.Commands.Base;
 using Kingmaker.UnitLogic.FactLogic;
@@ -28,6 +30,15 @@ namespace ArdubsEnemyIntelligence;
 internal static class BodyBlocking
 {
     private static readonly ConditionalWeakTable<Path, Snapshot> Paths = new ConditionalWeakTable<Path, Snapshot>();
+    private static readonly ConditionalWeakTable<Path, PointMoveRequest> PointMoves = new ConditionalWeakTable<Path, PointMoveRequest>();
+    private sealed class PointMoveRequest
+    {
+        internal bool RejectedProjection;
+        internal string? Rejection;
+        internal Vector3? PreparedDestination;
+        internal GraphNode? DestinationNode;
+    }
+    [ThreadStatic] internal static bool GroundPreviewSearch;
     private static readonly ConditionalWeakTable<UnitCommand, CommandOrigin> AttackOrigins =
         new ConditionalWeakTable<UnitCommand, CommandOrigin>();
     private sealed class CommandOrigin
@@ -161,24 +172,46 @@ internal static class BodyBlocking
             turn.GetEnabledFiveFootStep(unit);
     }
 
-    private static bool Applies(UnitMovementAgent? agent)
+    private static bool OrdinaryCharge(UnitMovementAgent? agent)
+    {
+        if (agent?.IsCharging != true) return false;
+        var actor = agent.Unit?.EntityData;
+        var cast = actor?.SaddledPart?.Rider?.Commands.UnitUseAbility ?? actor?.Commands.UnitUseAbility;
+        // Demon Charge sets IsCharging too, but its teleport must retain the
+        // native forced-movement exemption. Only ordinary Charge opts in.
+        return cast?.Ability?.Blueprint.GetComponent<AbilityCustomCharge>() != null;
+    }
+
+    private static bool Applies(UnitMovementAgent? agent) => AppliesToMovement(agent, OrdinaryCharge(agent));
+
+    private static bool AppliesToMovement(UnitMovementAgent? agent, bool charging)
     {
         var unit = agent?.Unit?.EntityData;
         return ArdubsEnemyIntelligenceMain.Settings.BodyBlockingEnabled && CombatController.IsInTurnBasedCombat() &&
-            unit != null && unit.IsInCombat && !agent!.m_IsInForceMode &&
+            unit != null && unit.IsInCombat &&
+            BodyBlockingPolicy.EnforceMovement(agent!.m_IsInForceMode, charging,
+                ArdubsEnemyIntelligenceMain.Settings.BodyBlockingCharges) &&
             unit.CutsceneControlledUnit?.GetCurrentlyActive() == null &&
-            (!agent.IsCharging || ArdubsEnemyIntelligenceMain.Settings.BodyBlockingCharges) &&
             (!ArdubsEnemyIntelligenceMain.Settings.PreserveSpecialBodyMovement || !agent.AvoidanceDisabled && !Special(unit));
     }
 
-    private static Snapshot? Capture(UnitMovementAgent? agent)
+    private static Snapshot? Capture(UnitMovementAgent? agent) => CaptureForMovement(agent, OrdinaryCharge(agent));
+
+    private static Snapshot? CaptureForMovement(UnitMovementAgent? agent, bool charging)
     {
-        if (!Applies(agent)) return null;
+        var started = PerformanceDiagnostics.Start();
+        try { return CaptureBodies(agent, charging); }
+        finally { PerformanceDiagnostics.End(PerformanceDiagnostics.Stage.BodySnapshot, started); }
+    }
+
+    private static Snapshot? CaptureBodies(UnitMovementAgent? agent, bool charging)
+    {
+        if (!AppliesToMovement(agent, charging)) return null;
         var actor = agent!.Unit.EntityData;
         // Use the active mechanics feature, not FlyHeight or wing animations.
         // Only passage changes: flying units still use occupied-endpoint checks.
         bool flying = actor.State.Features.Flying;
-        var fiveFootStep = !agent.IsCharging && UsesFiveFootStep(actor);
+        var fiveFootStep = !charging && UsesFiveFootStep(actor);
         var bodies = new List<Body>();
         var flyoverBodies = new List<Body>();
         foreach (var other in Kingmaker.Game.Instance.State.Units)
@@ -200,7 +233,7 @@ internal static class BodyBlocking
             var blocks = !BodyBlockingPolicy.IgnoreFriendlyForStep(ally, fiveFootStep,
                 ArdubsEnemyIntelligenceMain.Settings.IgnoreFriendlyBlockingOnFiveFootStep) &&
                 BodyBlockingPolicy.BlocksPassage(hostile, ally, flying,
-                ArdubsEnemyIntelligenceMain.Settings.BlockHostilePassage, ArdubsEnemyIntelligenceMain.Settings.AllowAlliedPassage && !agent.IsCharging,
+                ArdubsEnemyIntelligenceMain.Settings.BlockHostilePassage, ArdubsEnemyIntelligenceMain.Settings.AllowAlliedPassage && !charging,
                 ArdubsEnemyIntelligenceMain.Settings.AllowFlyingEnemyPassage);
             var stops = ArdubsEnemyIntelligenceMain.Settings.PreventStoppingOverlap &&
                 BodyBlockingPolicy.BlocksStopping(ally, fiveFootStep,
@@ -238,6 +271,15 @@ internal static class BodyBlocking
         var actor = agent?.Unit?.EntityData;
         var target = agent?.m_DestinationAgent?.Unit?.EntityData;
         var approach = path as ABPathWithClearance;
+        // The seeker also handles AI, spell and weapon approaches. Restrict
+        // endpoint projection checks to selected-unit ground movement requests.
+        PointMoves.Remove(path); // Paths are pooled.
+        if (ArdubsEnemyIntelligenceMain.Settings.BodyBlockingEnabled && CombatController.IsInTurnBasedCombat() &&
+            approach != null && (GroundPreviewSearch || actor != null && IsSelectedActor(actor) &&
+            (actor.IsDirectlyControllable || actor.SaddledPart?.Rider?.IsDirectlyControllable == true)) &&
+            (approach.endingCondition is not ABPathWithClearance.LosPathConditionForGrid pointCondition ||
+             pointCondition.m_ApproachRadius <= 0f))
+            PointMoves.Add(path, new PointMoveRequest());
         var hostileApproach = ArdubsEnemyIntelligenceMain.Settings.BodyBlockingEnabled && actor?.IsInCombat == true &&
             approach?.endingCondition is ABPathWithClearance.LosPathConditionForGrid condition &&
             condition.m_ApproachRadius > 0f &&
@@ -251,6 +293,111 @@ internal static class BodyBlocking
         var snapshot = Capture(agent);
         Remember(path, snapshot);
         return path;
+    }
+
+    // Native nearest-node lookup may scan outward across a whole graph. Prove
+    // that a point-move request has some nearby candidate first, using only a
+    // small grid region and the native walkability/tag/connected-area filter.
+    internal static bool PrepareGroundDestination(ABPathWithClearance path)
+    {
+        if (!PointMoves.TryGetValue(path, out var request) || path.error) return true;
+        if (!GroundStopAllowed(path, path.originalEndPoint))
+        {
+            RejectGroundDestination(path, request, "requested ground stop is occupied");
+            return false;
+        }
+        var active = AstarPath.active;
+        var grids = new List<GridGraph>();
+        path.nnConstraint.tags = path.enabledTags;
+        for (var index = 0; index < active.graphs.Length; index++)
+        {
+            var graph = active.graphs[index];
+            if (graph == null || !path.nnConstraint.SuitableGraph(index, graph)) continue;
+            if (graph is not GridGraph grid) return true; // Let other native graph types decide.
+            grids.Add(grid);
+        }
+        if (grids.Count == 0) return true;
+        if (path.nnConstraint is PathNNConstraint connected)
+        {
+            var start = active.GetNearest(path.startPoint, path.nnConstraint);
+            if (start.node == null) return true;
+            connected.SetStart(start.node);
+        }
+        foreach (var grid in grids)
+        {
+            // A clamped point may lie at the edge of its cell, not its centre.
+            // Include that half-diagonal so this preflight cannot reject it.
+            var radius = Math.Max(2f, grid.nodeSize * Mathf.Sqrt(2f)) + grid.nodeSize * Mathf.Sqrt(0.5f);
+            var bounds = new Bounds(path.originalEndPoint, Vector3.one * (radius * 2f));
+            foreach (var node in grid.GetNodesInRegion(bounds))
+                if (path.nnConstraint.Suitable(node) &&
+                    Vector3.Distance((Vector3)node.position, path.originalEndPoint) <= radius)
+                    return true;
+        }
+        RejectGroundDestination(path, request, "no nearby native ground node");
+        return false;
+    }
+
+    private static bool GroundStopAllowed(Path path, Vector3 destination)
+    {
+        var snapshot = For(path);
+        if (snapshot?.PreventOverlap != true ||
+            BodyBlockingPolicy.CanStopAction(snapshot.Origin, ToPoint(destination), snapshot.Bodies)) return true;
+        // A unit already overlapping another body must still be able to move
+        // outward, even when one short step cannot leave that body completely.
+        var length = BodyBlockingPolicy.Length(snapshot.Origin, ToPoint(destination));
+        return BodyBlockingPolicy.RouteLimit(snapshot.Origin, new[] { ToPoint(destination) },
+            length, snapshot.Bodies, true) >= length - 0.0001;
+    }
+
+    private static void RejectGroundDestination(Path path, PointMoveRequest request, string reason)
+    {
+        request.RejectedProjection = true;
+        request.Rejection = reason;
+        path.Error();
+    }
+
+    // Runs after native nearest-node selection, before the A* expansion. Only
+    // immutable path/graph data is read here; this may run on a worker thread.
+    internal static void RejectDistantGroundProjection(ABPathWithClearance path)
+    {
+        if (path.error || !PointMoves.TryGetValue(path, out var request)) return;
+        if (BodyBlockingPolicy.DistantGroundProjection(ToPoint(path.originalEndPoint),
+                ToPoint(path.endPoint), path.gridGraph?.nodeSize ?? 0.5f))
+        {
+            RejectGroundDestination(path, request, "native ground projection is distant");
+            return;
+        }
+        request.PreparedDestination = path.endPoint;
+        request.DestinationNode = path.endNode;
+        if (!GroundStopAllowed(path, path.endPoint))
+            RejectGroundDestination(path, request, "projected ground stop is occupied");
+        else if (path.endNode != null && !path.CanTraverse(path, path.endNode))
+            RejectGroundDestination(path, request, "destination node is not traversable");
+    }
+
+    // Use the native clamped cursor point at the destination, rather than a
+    // cell centre that may overlap a neighbouring body. Terrain still uses
+    // the native node/connection checks; only body geometry uses this point.
+    internal static Vector3 TraversalPosition(Path path, GraphNode node) =>
+        PointMoves.TryGetValue(path, out var request) && ReferenceEquals(node, request.DestinationNode) &&
+        request.PreparedDestination.HasValue ? request.PreparedDestination.Value : (Vector3)node.position;
+
+    internal static bool GroundEndpointAllowed(Path path, GraphNode node) =>
+        PointMoves.TryGetValue(path, out var request) && ReferenceEquals(node, request.DestinationNode) &&
+        request.PreparedDestination.HasValue && GroundStopAllowed(path, request.PreparedDestination.Value);
+
+    internal static void RestoreGroundDestination(Path path)
+    {
+        if (path.error || path.CompleteState != PathCompleteState.Complete || path is not ABPath approach ||
+            !PointMoves.TryGetValue(path, out var request) || !request.PreparedDestination.HasValue ||
+            !ReferenceEquals(approach.endNode, request.DestinationNode) ||
+            path.vectorPath == null || path.vectorPath.Count == 0) return;
+        // XPath replaces endPoint when it accepts a node. Restore the prepared
+        // point only if the search actually reached its intended node. A
+        // movement-horizon fallback must never become an unsearched shortcut.
+        approach.endPoint = request.PreparedDestination.Value;
+        path.vectorPath[path.vectorPath.Count - 1] = request.PreparedDestination.Value;
     }
 
     internal static Snapshot? For(Path path) => ArdubsEnemyIntelligenceMain.Settings.BodyBlockingEnabled &&
@@ -300,6 +447,62 @@ internal static class BodyBlocking
         UnitCommand.IsUnitCloseEnough(context.DestinationPoint, position,
             position + LineOfSightGeometry.EyeShift, context.ActionRangeWithCorpulence, true, 0f);
 
+    // Area effects are intentionally outside Risk/Squish scoring, but their
+    // unit-targeted approaches must obey the same live body-clearance rules,
+    // independently of whether intelligence scoring manages this actor.
+    internal static bool ManagesAbilityApproach(DecisionContext context) =>
+        ArdubsEnemyIntelligenceMain.Settings.BodyBlockingEnabled &&
+        context.Ability is { } ability && ability.Blueprint.CanTargetEnemies &&
+        !ability.Blueprint.NotOffensive && !ability.Blueprint.CanTargetPoint &&
+        context.Target?.Unit is { } target && context.Unit.IsEnemy(target) &&
+        Applies(context.Unit.View?.AgentASP);
+
+    internal static string? ImpossibleAbilityApproach(DecisionContext context)
+    {
+        if (context.Ability?.Blueprint.GetComponent<AbilityCustomCharge>() != null &&
+            context.Target?.Unit is { } chargeTarget && !ChargeRouteAllowed(context.Unit, chargeTarget))
+            return "straight charge lane crosses occupied space";
+        // Existing overlaps may act in place. Do not make this early filter
+        // stricter than the native range check or the live stopping policy.
+        if (InActionRange(context, context.Unit.Position)) return null;
+        var snapshot = Capture(context.Unit.View?.AgentASP);
+        if (snapshot?.PreventOverlap != true || !BodyBlockingPolicy.ApproachFullyOccupied(
+                ToPoint(context.DestinationPoint), context.ActionRangeWithCorpulence, snapshot.Bodies)) return null;
+        return "native ability range has no unoccupied stopping position; path search skipped";
+    }
+
+    private static string? LastChargeLogKey;
+    private static DateTime LastChargeLogUtc;
+
+    internal static bool ChargeRouteAllowed(UnitEntityData caster, UnitEntityData target)
+    {
+        if (!ArdubsEnemyIntelligenceMain.Settings.BodyBlockingEnabled ||
+            !ArdubsEnemyIntelligenceMain.Settings.BodyBlockingCharges || !CombatController.IsInTurnBasedCombat()) return true;
+        var mover = caster.RiderPart?.SaddledUnit ?? caster;
+        var snapshot = CaptureForMovement(mover.View?.AgentASP, true);
+        if (snapshot == null) return true;
+        var stop = BodyBlockingPolicy.ChargeStop(snapshot.Origin, ToPoint(target.Position),
+            UnitAttack.GetApproachRadius(caster.GetFirstWeapon(), caster, target));
+        // Charge follows a straight ForcedPath and stops at weapon reach. A
+        // normal detour path (or the ability's activation range) proves nothing
+        // about whether this particular movement can pass the intervening bodies.
+        if (BodyBlockingPolicy.RouteIsClear(snapshot.Origin, new[] { stop }, snapshot.Bodies, snapshot.PreventOverlap)) return true;
+        if (ArdubsEnemyIntelligenceMain.Settings.ShowBodyBlockingInLog)
+        {
+            var key = caster.UniqueId + ":" + target.UniqueId;
+            var now = DateTime.UtcNow;
+            if (key != LastChargeLogKey || now - LastChargeLogUtc >= TimeSpan.FromSeconds(5))
+            {
+                LastChargeLogKey = key;
+                LastChargeLogUtc = now;
+                var endpoint = new Vector3((float)stop.X, (float)stop.Y, (float)stop.Z);
+                TargetingLog.Write($"Charge lane rejected: {caster.CharacterName} -> {target.CharacterName}; " +
+                    $"from {At(snapshot.Origin)}; attack stop {At(stop)}; nearby [{NearBodies(snapshot, endpoint, mover)}]");
+            }
+        }
+        return false;
+    }
+
     // Apply the same passage/stopping geometry to ability selection that the
     // preview and live movement guard use. A flying unit may cross a hostile
     // footprint, but its movement-action boundary must still be a legal stop.
@@ -342,8 +545,18 @@ internal static class BodyBlocking
         restored = false;
         snappedToNode = false;
         var snapshot = For(path);
-        if (start || snapshot == null || path.error || path.path == null || path.path.Count == 0 ||
-            !(path is ABPathWithClearance approach) ||
+        if (start || snapshot == null || path.error || path.path == null || path.path.Count == 0) return snapped;
+        if (path.CompleteState == PathCompleteState.Complete &&
+            PointMoves.TryGetValue(path, out var pointMove) && pointMove.PreparedDestination.HasValue &&
+            ReferenceEquals(path.endNode, pointMove.DestinationNode))
+        {
+            // The final connection was checked against this clamped point.
+            // Snapping it back to the occupied cell centre loses that route.
+            restored = true;
+            snappedToNode = true;
+            return pointMove.PreparedDestination.Value;
+        }
+        if (!(path is ABPathWithClearance approach) ||
             !(approach.endingCondition is ABPathWithClearance.LosPathConditionForGrid condition)) return snapped;
         bool Valid(Vector3 point) =>
             GeometryUtils.SqrMechanicsDistance(point, path.originalEndPoint) <= condition.m_ApproachRadius * condition.m_ApproachRadius &&
@@ -588,8 +801,26 @@ internal static class BodyBlocking
             (UnitCommand?)rider?.Commands.Attack ??
             (UnitCommand?)actor.Commands.UnitUseAbility ?? actor.Commands.Attack;
         if (command == null) return rider == null ? "none" : $"none (rider {rider.CharacterName})";
-        return $"{command.Executor.CharacterName}:{command.GetType().Name} -> " +
-            (command.TargetUnit?.CharacterName ?? "point");
+        return DescribeCommand(command);
+    }
+
+    private static string DescribeCommand(UnitCommand command) =>
+        $"{command.Executor.CharacterName}:{command.GetType().Name}" +
+        (command is UnitUseAbility cast ? $" [{cast.Ability?.Name ?? "unknown spell"}]" : "") + " -> " +
+        (ReferenceEquals(command.Executor, command.TargetUnit) ? "self" : command.TargetUnit?.CharacterName ?? "point");
+
+    internal static void LogAiAbilityCommand(UnitCommand command)
+    {
+        if (!ArdubsEnemyIntelligenceMain.Settings.ShowBodyBlockingInLog ||
+            !ArdubsEnemyIntelligenceMain.Settings.ModEnabled || command is not UnitUseAbility cast ||
+            cast.AiAction == null || !TargetingState.IsManaged(cast.Executor)) return;
+        var path = cast.ForcedPath;
+        var snapshot = path == null ? null : For(path);
+        TargetingLog.Write($"AI cast accepted: {DescribeCommand(cast)}; action {cast.AiAction.Blueprint.name}; " +
+            $"cost {cast.Type}; caster at {At(cast.Executor.Position)}; " +
+            $"target at {At(cast.TargetUnit?.Position)}; approach radius {cast.ApproachRadius:0.00}m; " +
+            $"forced route #{Trace(path)}; route origin {(snapshot == null ? "unknown" : At(snapshot.Origin))}; " +
+            $"route end {At(PathEnd(path))}");
     }
 
     private static string NearBodies(Snapshot? snapshot, Vector3 point, UnitEntityData actor)
@@ -666,7 +897,8 @@ internal static class BodyBlocking
         var pointer = Kingmaker.Game.Instance.DefaultPointerController;
         var hovered = pointer.PointerOn != null ? pointer.PointerOn.GetComponent<UnitEntityView>()?.EntityData : null;
         TargetingLog.Write($"Pathfinding preview #{Trace(path)}: {actor.CharacterName}; command {CommandFor(actor)}; " +
-            $"request {status}; actor now {At(actor.Position)}; search start " +
+            $"request {status}; distant ground projection rejected " +
+            $"{(PointMoves.TryGetValue(path, out var pointMove) && pointMove.RejectedProjection)}; actor now {At(actor.Position)}; search start " +
             $"{(snapshot == null ? "unknown" : At(snapshot.Origin))} " +
             $"({(snapshot == null ? "unknown" : BodyBlockingPolicy.CanStop(snapshot.Origin, snapshot.Bodies) ? "clear" : "occupied")}); " +
             $"goal {At(goal)} ({StopStatus(snapshot, goal)}); " +
@@ -678,6 +910,9 @@ internal static class BodyBlocking
             $"{(hovered == null ? "none" : hovered.CharacterName + " [" + hovered.UniqueId + "] at " + At3(hovered.Position))}; " +
             $"request goal {At3(goal)}; requested radius {requestedRadius:0.00}m; " +
             $"native projected end {At3(projectedEnd)}; distant projection {distantProjection}; " +
+            $"ground request {pointMove != null}; prepared ground stop {At3(pointMove?.PreparedDestination)}; " +
+            $"ground rejection {pointMove?.Rejection ?? "none"}; reached ground node " +
+            $"{(pointMove?.DestinationNode != null && ReferenceEquals((path as ABPath)?.endNode, pointMove.DestinationNode))}; " +
             $"distant route end {distantRouteEnd}; current visual goal {At3(preview.m_CurrentPathTargetPoint)}; " +
             $"previous/current prediction goal {At3(preview.m_LastUpdateData?.ApproachPoint)}; " +
             $"latest failed request clears old preview {status != PathCompleteState.Complete}; " +
@@ -757,6 +992,7 @@ internal static class BodyBlocking
             $"command {CommandFor(agent.Unit.EntityData)}; from {At(from)} ({StopStatus(snapshot, from)}); " +
             $"grid cell {(grid == null ? "unknown" : $"{grid.nodeSize:0.00}m")}; " +
             $"destination {At(agent.m_Destination)}; route end {At(end)} ({StopStatus(snapshot, end)}); " +
+            $"charging {agent.IsCharging}; forced movement {agent.m_IsInForceMode}; " +
             $"trimmed {pathSnapshot?.ClearanceLimited == true}; " +
             $"same path as displayed {ReferenceEquals(preview?.m_CurrentPath, path)} " +
             $"(preview #{Trace(preview?.m_CurrentPath)}); " +
@@ -807,6 +1043,11 @@ internal static class BodyBlocking
         // Native movement can borrow a final tick to reach its endpoint. A
         // negative remaining range means no further movement, not a negative budget.
         var available = remaining > 0 ? remaining + length : length;
+        // Charge spends its action before forced movement begins. Its travel
+        // budget is the remaining straight route, not an already-spent move
+        // action. In particular, a flying charge can finish crossing a body.
+        if (agent.IsCharging && agent.m_IsInForceMode && PathEnd(agent.Path) is { } chargeEnd)
+            available = Math.Max(length, Vector3.Distance(previous, chargeEnd));
         var allowed = LimitStep(snapshot, previous, next, agent.Path, agent.m_NextPointIndex, available, false);
         if (allowed >= length - 0.0001) return next;
         Stopped.Remove(agent);

@@ -30,6 +30,48 @@ internal static class BodyBlockingPatches
         return path;
     }
 
+    private static Path FindPreviewPath(UnitMovementAgent agent, Vector3 destination, OnPathDelegate callback,
+        float? approachRadius, bool needLos, float ignoredBlockerRadius)
+    {
+        var previous = BodyBlocking.GroundPreviewSearch;
+        BodyBlocking.GroundPreviewSearch = !approachRadius.HasValue || approachRadius.Value <= 0f;
+        try { return agent.FindPath(destination, callback, approachRadius, needLos, ignoredBlockerRadius); }
+        finally { BodyBlocking.GroundPreviewSearch = previous; }
+    }
+
+    [HarmonyPatch(typeof(PathVisualizer), nameof(PathVisualizer.CalculatePathForCommand))]
+    private static class GroundPreviewScope
+    {
+        [HarmonyPrefix]
+        private static void Prefix(out long __state) => __state = PerformanceDiagnostics.Start();
+
+        [HarmonyFinalizer]
+        private static Exception? Finalizer(Exception? __exception, long __state)
+        {
+            PerformanceDiagnostics.End(PerformanceDiagnostics.Stage.PreviewSearch, __state);
+            return __exception;
+        }
+
+        [HarmonyTranspiler]
+        private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            var native = AccessTools.Method(typeof(UnitMovementAgent), nameof(UnitMovementAgent.FindPath));
+            var wrapper = AccessTools.Method(typeof(BodyBlockingPatches), nameof(FindPreviewPath));
+            var matches = 0;
+            foreach (var code in instructions)
+            {
+                if (code.Calls(native))
+                {
+                    code.opcode = OpCodes.Call;
+                    code.operand = wrapper;
+                    matches++;
+                }
+                yield return code;
+            }
+            if (matches != 1) throw new InvalidOperationException("Cannot identify the native preview path search.");
+        }
+    }
+
     [HarmonyPatch(typeof(SeekerWithClearance), nameof(SeekerWithClearance.StartPathWithClerance))]
     private static class AttachBeforeSearch
     {
@@ -60,8 +102,31 @@ internal static class BodyBlockingPatches
             if (!__result) return; // Never relax native terrain/tag restrictions.
             var snapshot = BodyBlocking.For(__0);
             if (snapshot != null)
-                __result = BodyBlockingPolicy.CanTraverse(BodyBlocking.ToPoint((Vector3)__1.position),
+                __result = BodyBlockingPolicy.CanTraverse(BodyBlocking.ToPoint(BodyBlocking.TraversalPosition(__0, __1)),
                     snapshot.Origin, snapshot.Bodies);
+        }
+    }
+
+    [HarmonyPatch(typeof(ABPathWithClearance), "Prepare")]
+    private static class GroundDestinationProjection
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(ABPathWithClearance __instance, out long __state)
+        {
+            __state = PerformanceDiagnostics.Start();
+            try { return BodyBlocking.PrepareGroundDestination(__instance); }
+            catch (Exception exception)
+            {
+                ArdubsEnemyIntelligenceMain.ModEntry.Logger.Error("Ground destination preflight: " + exception);
+                return true;
+            }
+        }
+
+        [HarmonyPostfix]
+        private static void Postfix(ABPathWithClearance __instance, long __state)
+        {
+            try { Guard(() => BodyBlocking.RejectDistantGroundProjection(__instance)); }
+            finally { PerformanceDiagnostics.End(PerformanceDiagnostics.Stage.PathPreparation, __state); }
         }
     }
 
@@ -80,8 +145,8 @@ internal static class BodyBlockingPatches
             if (!native) return false;
             var snapshot = BodyBlocking.For(path);
             return snapshot == null || BodyBlockingPolicy.CanTraverseEdge(
-                BodyBlocking.ToPoint((Vector3)from.position),
-                BodyBlocking.ToPoint((Vector3)next.position), snapshot.Bodies);
+                BodyBlocking.ToPoint(BodyBlocking.TraversalPosition(path, from)),
+                BodyBlocking.ToPoint(BodyBlocking.TraversalPosition(path, next)), snapshot.Bodies);
         }
 
         [HarmonyTranspiler]
@@ -160,8 +225,9 @@ internal static class BodyBlockingPatches
         {
             var snapshot = BodyBlocking.For(___abPath);
             if (__result && snapshot?.PreventOverlap == true)
-                __result = BodyBlockingPolicy.CanStopAction(snapshot.Origin, BodyBlocking.ToPoint(__0.node == ___abPath.startNode
-                    ? ___abPath.originalStartPoint : (Vector3)__0.node.position), snapshot.Bodies);
+                __result = BodyBlocking.GroundEndpointAllowed(___abPath, __0.node) ||
+                    BodyBlockingPolicy.CanStopAction(snapshot.Origin, BodyBlocking.ToPoint(__0.node == ___abPath.startNode
+                        ? ___abPath.originalStartPoint : BodyBlocking.TraversalPosition(___abPath, __0.node)), snapshot.Bodies);
         }
     }
 
@@ -312,7 +378,11 @@ internal static class BodyBlockingPatches
         [HarmonyPrefix]
         private static void Prefix(Seeker.ModifierPass __0, Path __1)
         {
-            if (__0 == Seeker.ModifierPass.PostProcess) Guard(() => BodyBlocking.RecordBeforeModifiers(__1));
+            if (__0 == Seeker.ModifierPass.PostProcess) Guard(() =>
+            {
+                BodyBlocking.RestoreGroundDestination(__1);
+                BodyBlocking.RecordBeforeModifiers(__1);
+            });
         }
 
         [HarmonyPostfix]

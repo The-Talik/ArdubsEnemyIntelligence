@@ -41,8 +41,9 @@ internal static class KnowledgeInspector
                 if (__instance.Unit == null || !CombatController.IsInTurnBasedCombat() || Game.Instance?.State == null)
                     return;
                 var units = Game.Instance.State.Units.Concat(Game.Instance.State.ExtraUnits)
-                    .Where(unit => unit != null && unit.IsInCombat);
-                __result = Append(__result, TargetingState.InspectKnowledge(__instance.Unit, units));
+                    .Where(unit => unit != null && unit.IsInCombat).ToArray();
+                var observer = TargetingState.ResolveInspectorObserver(__instance.Unit, units);
+                __result = Append(__result, TargetingState.InspectKnowledge(observer, units));
             }
             catch (Exception exception)
             {

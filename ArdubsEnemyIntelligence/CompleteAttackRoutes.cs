@@ -13,6 +13,18 @@ internal static class CompleteAttackRoutes
 {
     [ThreadStatic] internal static DecisionContext? Current;
 
+    internal static bool ClearSelfApproach(DecisionContext context, bool managed)
+    {
+        if (!managed || context.Unit is null || !ReferenceEquals(context.Unit, context.Target?.Unit)) return false;
+        // Native ScorePath returns immediately for self targets. InitAction
+        // does not clear CurrentPath, and selecting a winner copies that stale
+        // path into BestPath and then ForcedPath. A self cast needs no approach.
+        var discarded = context.CurrentPath != null;
+        context.CurrentPath = null; // Use the setter to release only its own claim.
+        context.CurrentEnableFiveFootStep = false;
+        return discarded;
+    }
+
     // PathVisualizer.FindPath has no destination agent. Its target point is
     // UnitCommand.GetTargetPoint(), which is the target unit's current position.
     internal static bool MatchesHostileTarget(Vector3 endpoint, Vector3 targetPosition,

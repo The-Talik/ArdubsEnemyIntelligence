@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Kingmaker.EntitySystem.Entities;
 
@@ -9,6 +10,50 @@ namespace ArdubsEnemyIntelligence;
 
 internal static partial class TargetingState
 {
+    private static DateTime NextInspectorIdentityLog;
+
+    // Native inspectors can receive an inspection copy. Resolve only explicit
+    // preview links or an exact persistent ID on a live combatant; never match
+    // names/blueprints, which would merge separate identical enemies.
+    internal static UnitEntityData ResolveInspectorObserver(UnitEntityData observer, UnitEntityData[] combatants)
+    {
+        if (Enemies.ContainsKey(observer)) return observer;
+        var source = observer;
+        var match = "no recorded memory";
+        var original = observer.PreviewOf.IsIdEmpty ? null : observer.PreviewOf.Entity;
+        if (original is not null && Enemies.ContainsKey(original))
+        {
+            source = original;
+            match = "explicit preview link";
+        }
+        else if (!string.IsNullOrEmpty(observer.UniqueId))
+        {
+            var live = combatants.FirstOrDefault(unit => unit.UniqueId == observer.UniqueId && Enemies.ContainsKey(unit));
+            if (live is not null)
+            {
+                source = live;
+                match = "exact live unit ID";
+            }
+        }
+        // This is a developer-only diagnostic. Do not log every hover frame or
+        // create knowledge simply to make an empty inspector look populated.
+        var now = DateTime.UtcNow;
+        if (ArdubsEnemyIntelligenceMain.Settings?.UmmLogging == true && ArdubsEnemyIntelligenceMain.ModEntry != null &&
+            now >= NextInspectorIdentityLog)
+        {
+            NextInspectorIdentityLog = now + TimeSpan.FromSeconds(5);
+            string Identity(UnitEntityData unit) => $"{unit.Blueprint.name} [{unit.UniqueId}]; object {RuntimeHelpers.GetHashCode(unit)}";
+            var sameBlueprint = Enemies.Keys.Where(unit => unit.Blueprint == observer.Blueprint).Take(8);
+            ArdubsEnemyIntelligenceMain.ModEntry.Logger.Log(
+                $"Inspector AI knowledge: {Identity(observer)}; lookup {match}; " +
+                $"preview original {(original is null ? "none" : Identity(original))}; " +
+                $"resolved {Identity(source)}; stored unit memories {Enemies.Count}; " +
+                $"same-blueprint recorded units [{string.Join(" | ", sameBlueprint.Select(Identity))}]; " +
+                $"last reset {LastMemoryResetReason}");
+        }
+        return source;
+    }
+
     // Deliberately avoid CurrentMemory/GetEnemy/GetKnowledge: even those accessors
     // can release a target lock, create memory, learn, or consume a knowledge roll.
     // All values below are stored snapshots; nothing queries another unit's stats.

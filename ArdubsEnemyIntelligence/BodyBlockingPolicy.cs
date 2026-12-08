@@ -39,6 +39,17 @@ internal static class BodyBlockingPolicy
     internal static bool OccupiesSpace(bool conscious, bool sleeping, bool unconsciousCondition, bool ignoreDowned) =>
         conscious && (!ignoreDowned || !sleeping && !unconsciousCondition);
 
+    internal static bool EnforceMovement(bool forced, bool charging, bool chargesEnabled) =>
+        (!forced || charging) && (!charging || chargesEnabled);
+
+    internal static Point ChargeStop(Point start, Point target, double approachRadius)
+    {
+        if (approachRadius < 0 || double.IsNaN(approachRadius) || double.IsInfinity(approachRadius))
+            throw new ArgumentOutOfRangeException(nameof(approachRadius));
+        var distance = Length(start, target);
+        return distance <= approachRadius ? start : Point.Lerp(start, target, (distance - approachRadius) / distance);
+    }
+
     internal static bool BlocksPassage(bool hostile, bool ally, bool flying,
         bool blockHostile, bool allowAllied, bool allowFlying) =>
         hostile && blockHostile && !(flying && allowFlying) || ally && !allowAllied;
@@ -91,6 +102,21 @@ internal static class BodyBlockingPolicy
     private static double Squared(Point a, Point b) => (a.X - b.X) * (a.X - b.X) + (a.Z - b.Z) * (a.Z - b.Z);
     internal static bool CanStop(Point p, IReadOnlyList<Body> bodies) =>
         bodies.All(b => !b.BlocksStopping || Squared(p, b.Center) + Epsilon >= b.Radius * b.Radius);
+
+    // If one occupant covers the entire action-range disk, no amount of grid
+    // searching can find a legal new stopping point. This proves impossibility
+    // only; all other cases still need the native terrain/LOS/path search.
+    internal static bool ApproachFullyOccupied(Point target, double range, IReadOnlyList<Body> bodies)
+    {
+        if (range < 0 || double.IsNaN(range)) throw new ArgumentOutOfRangeException(nameof(range));
+        return bodies.Any(body => body.BlocksStopping &&
+            Math.Sqrt(Squared(target, body.Center)) + range < body.Radius - Epsilon);
+    }
+
+    // Allow ordinary grid snapping, but never turn an invalid ground point
+    // into a destination across the map or on a distant floor.
+    internal static bool DistantGroundProjection(Point requested, Point projected, double nodeSize) =>
+        Length(requested, projected) > Math.Max(2.0, nodeSize * Math.Sqrt(2.0));
 
     // Occupancy constrains a new movement endpoint, not acting in the space a
     // command already occupied. Do not make an existing overlap prevent actions.
